@@ -18,7 +18,7 @@
       <li>Opens common picture formats, saves PNG</li>
     </ul>
   </description>
-  <url type="homepage">https://github.com/dmdamen/GnomePaint</url>
+  <url type="homepage">https://github.com/dmdamen/GnomeAppPaint</url>
   <launchable type="desktop-id">io.github.dmdamen.GnomePaint.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
