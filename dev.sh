@@ -79,7 +79,8 @@ mutants() {
   local status=0
   in_container -- bash -euc "$HEADLESS cargo mutants --workspace --output target --no-shuffle \"\$@\"" \
     bash "${args[@]}" || status=$?
-  [[ $status == 3 ]] && return 0
+  # It also exits 3 when mutants survived besides the timeouts.
+  [[ $status == 3 && ! -s target/mutants.out/missed.txt ]] && return 0
   return "$status"
 }
 
