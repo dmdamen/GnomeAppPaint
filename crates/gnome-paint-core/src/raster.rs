@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 
 use crate::image::Image;
+use crate::selection::Selection;
 
 pub type Point = (i32, i32);
 
@@ -88,9 +89,31 @@ fn contains(shape: Shape, (x0, y0, x1, y1): (i32, i32, i32, i32), inset: i32, x:
     }
 }
 
+/// The pixels of a `width` × `height` picture inside the closed polygon with
+/// these corners. Where it overlaps itself, every other layer is a hole.
+pub fn polygon(corners: &[Point], width: u32, height: u32) -> Vec<Point> {
+    let mut points = Vec::new();
+    for y in 0..height as i32 {
+        let mut crossings: Vec<i32> = Vec::new();
+        for (i, a) in corners.iter().enumerate() {
+            let b = corners[(i + 1) % corners.len()];
+            if (a.1 <= y) != (b.1 <= y) {
+                let along = f64::from(y - a.1) / f64::from(b.1 - a.1);
+                crossings.push((f64::from(a.0) + along * f64::from(b.0 - a.0)).ceil() as i32);
+            }
+        }
+        crossings.sort_unstable();
+        for [from, to] in crossings.as_chunks::<2>().0 {
+            points.extend(((*from).max(0)..(*to).min(width as i32)).map(|x| (x, y)));
+        }
+    }
+    points
+}
+
 /// The pixels connected to `start` (up, down, left, right) whose colour
-/// differs from the start pixel's by at most `tolerance` percent.
-pub fn flood(image: &Image, start: Point, tolerance: u8) -> Vec<Point> {
+/// differs from the start pixel's by at most `tolerance` percent, without
+/// leaving the selection `within`.
+pub fn flood(image: &Image, start: Point, tolerance: u8, within: Option<&Selection>) -> Vec<Point> {
     let Some(target) = image.get(start.0, start.1) else {
         return Vec::new();
     };
@@ -100,7 +123,10 @@ pub fn flood(image: &Image, start: Point, tolerance: u8) -> Vec<Point> {
     let mut points = Vec::new();
     while let Some((x, y)) = queue.pop_front() {
         let Some(i) = image.index(x, y) else { continue };
-        if seen[i] || u32::from(image.pixels()[i].distance(target)) * 100 > limit {
+        if seen[i]
+            || within.is_some_and(|s| !s.mask()[i])
+            || u32::from(image.pixels()[i].distance(target)) * 100 > limit
+        {
             continue;
         }
         seen[i] = true;
@@ -221,9 +247,9 @@ mod tests {
     #[test]
     fn flood_stops_at_other_colours() {
         let img = board();
-        assert_eq!(sorted(flood(&img, (0, 0), 0)), vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
-        assert_eq!(flood(&img, (3, 0), 0).len(), 3);
-        assert_eq!(flood(&img, (9, 9), 0), vec![]);
+        assert_eq!(sorted(flood(&img, (0, 0), 0, None)), vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+        assert_eq!(flood(&img, (3, 0), 0, None).len(), 3);
+        assert_eq!(flood(&img, (9, 9), 0, None), vec![]);
     }
 
     #[test]
@@ -231,9 +257,31 @@ mod tests {
         let mut img = Image::new(3, 1, Rgba::WHITE);
         img.set(1, 0, Rgba::new(255, 255, 204, 255)); // 51 off = 20%
         img.set(2, 0, Rgba::new(255, 255, 203, 255)); // 52 off
-        assert_eq!(flood(&img, (0, 0), 19).len(), 1);
-        assert_eq!(flood(&img, (0, 0), 20).len(), 2);
-        assert_eq!(flood(&img, (0, 0), 100).len(), 3);
-        assert_eq!(flood(&img, (0, 0), 200).len(), 3);
+        assert_eq!(flood(&img, (0, 0), 19, None).len(), 1);
+        assert_eq!(flood(&img, (0, 0), 20, None).len(), 2);
+        assert_eq!(flood(&img, (0, 0), 100, None).len(), 3);
+        assert_eq!(flood(&img, (0, 0), 200, None).len(), 3);
+    }
+
+    #[test]
+    fn polygon_fills_between_its_edges() {
+        assert_eq!(polygon(&[(1, 0), (3, 0), (3, 2), (1, 2)], 9, 9), [(1, 0), (2, 0), (1, 1), (2, 1)]);
+        assert_eq!(polygon(&[(0, 0), (4, 0), (0, 4)], 9, 9).len(), 4 + 3 + 2 + 1);
+        assert_eq!(polygon(&[(0, 0), (4, 4)], 9, 9), []);
+        assert_eq!(polygon(&[], 9, 9), []);
+    }
+
+    #[test]
+    fn polygon_stays_inside_the_picture() {
+        let p = polygon(&[(-5, -5), (50, -5), (50, 50), (-5, 50)], 3, 2);
+        assert_eq!(p, [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn polygon_has_holes_where_it_crosses_itself() {
+        // Around the outer square, then the inner one: even-odd.
+        let p = [(0, 0), (6, 0), (6, 6), (0, 6), (0, 0), (2, 2), (4, 2), (4, 4), (2, 4), (2, 2)];
+        let filled = polygon(&p, 9, 9);
+        assert!(filled.contains(&(1, 1)) && filled.contains(&(5, 3)) && !filled.contains(&(3, 3)));
     }
 }

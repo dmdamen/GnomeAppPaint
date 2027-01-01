@@ -8,8 +8,11 @@ use gtk::{gdk, glib};
 
 /// Opens any format GDK can read (PNG, JPEG, TIFF, …).
 pub fn load(path: &Path) -> Result<Image, String> {
-    let texture = gdk::Texture::from_filename(path).map_err(|e| e.to_string())?;
-    let mut downloader = gdk::TextureDownloader::new(&texture);
+    from_texture(&gdk::Texture::from_filename(path).map_err(|e| e.to_string())?)
+}
+
+pub fn from_texture(texture: &gdk::Texture) -> Result<Image, String> {
+    let mut downloader = gdk::TextureDownloader::new(texture);
     downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
     let (bytes, stride) = downloader.download_bytes();
     let (w, h) = (texture.width() as u32, texture.height() as u32);
@@ -18,15 +21,18 @@ pub fn load(path: &Path) -> Result<Image, String> {
     Image::from_rgba8(w, h, &data).ok_or_else(|| "The picture has an unexpected size".to_owned())
 }
 
+pub fn to_texture(image: &Image) -> gdk::Texture {
+    let (w, h) = (image.width() as i32, image.height() as i32);
+    let bytes = glib::Bytes::from_owned(image.to_rgba8());
+    gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8, &bytes, w as usize * 4).upcast()
+}
+
 /// Writes a PNG. It goes to a temporary file first, so a failed save never
 /// leaves a half-written picture in place of the old one.
 pub fn save_png(path: &Path, image: &Image) -> Result<(), String> {
-    let (w, h) = (image.width() as i32, image.height() as i32);
-    let bytes = glib::Bytes::from_owned(image.to_rgba8());
-    let texture = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8, &bytes, w as usize * 4);
     let name = path.file_name().ok_or("No file name")?.to_string_lossy();
     let temp = path.with_file_name(format!(".{name}.part"));
-    texture.save_to_png(&temp).map_err(|e| e.to_string())?;
+    to_texture(image).save_to_png(&temp).map_err(|e| e.to_string())?;
     std::fs::rename(&temp, path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
         e.to_string()

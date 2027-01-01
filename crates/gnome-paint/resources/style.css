@@ -1,0 +1,41 @@
+/* The picture lies on a darker desk, so its edges show. */
+.canvas-area {
+  background-color: color-mix(in srgb, var(--window-bg-color), black 10%);
+}
+.picture {
+  box-shadow: 0 0 0 1px alpha(black, 0.15), 0 2px 8px alpha(black, 0.25);
+}
+
+.tool-button {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+}
+.tool-button:checked {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}
+
+/* The two overlapping color wells under the tools. */
+.color-well > button {
+  padding: 2px;
+  min-width: 24px;
+  min-height: 24px;
+  background-color: var(--window-bg-color);
+  box-shadow: 0 0 0 1px alpha(currentColor, 0.4);
+}
+.color-well colorswatch {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+.layer-thumbnail {
+  background-color: white;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px alpha(currentColor, 0.2);
+}
+
+/* The eye itself shows whether the layer is visible. */
+.layer-eye:checked:not(:hover) {
+  background-color: transparent;
+}

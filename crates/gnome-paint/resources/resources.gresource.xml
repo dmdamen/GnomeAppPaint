@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/github/dmdamen/GnomePaint">
+    <file>style.css</file>
+    <file>icons/scalable/actions/gnome-paint-brush-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-ellipse-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-eraser-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-fill-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-line-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-pencil-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-rectangle-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-rectangle-select-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-ellipse-select-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-lasso-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-magic-wand-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-move-pixels-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-move-selection-symbolic.svg</file>
+  </gresource>
+</gresources>

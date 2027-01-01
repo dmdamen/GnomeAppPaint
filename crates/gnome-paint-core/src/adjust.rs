@@ -4,7 +4,6 @@
 //! adjustment effects), MIT License; see `LICENSES/Paint.NET.txt`.
 
 use crate::color::Rgba;
-use crate::image::Image;
 
 /// The pixel's brightness as Paint.NET rounds it (down).
 fn intensity(c: Rgba) -> i32 {
@@ -92,10 +91,9 @@ pub fn sepia() -> impl Fn(Rgba) -> Rgba {
     }
 }
 
-/// Stretches every channel of `image` over the full range.
-pub fn auto_level(image: &Image) -> impl Fn(Rgba) -> Rgba + use<> {
-    let curves =
-        [|c: &Rgba| c.r, |c: &Rgba| c.g, |c: &Rgba| c.b].map(|channel| auto_curve(image.pixels().iter().map(channel)));
+/// Stretches every channel of `pixels` over the full range.
+pub fn auto_level(pixels: &[Rgba]) -> impl Fn(Rgba) -> Rgba + use<> {
+    let curves = [|c: &Rgba| c.r, |c: &Rgba| c.g, |c: &Rgba| c.b].map(|channel| auto_curve(pixels.iter().map(channel)));
     // Like Paint.NET: a channel without any range leaves the image alone.
     let valid = curves.iter().all(|(low, high, _)| low < high);
     move |c| {
@@ -218,33 +216,28 @@ mod tests {
         assert_eq!((sepia()(gray(0)), sepia()(gray(255))), (gray(0), gray(255)));
     }
 
-    fn image(colors: &[Rgba]) -> Image {
-        let bytes: Vec<u8> = colors.iter().flat_map(|c| [c.r, c.g, c.b, c.a]).collect();
-        Image::from_rgba8(colors.len() as u32, 1, &bytes).unwrap()
-    }
-
     #[test]
     fn auto_level_uses_the_full_range() {
-        let f = auto_level(&image(&[gray(50), gray(100), gray(150)]));
+        let f = auto_level(&[gray(50), gray(100), gray(150)]);
         assert_eq!([20, 50, 100, 150, 200].map(|v| f(gray(v)).r), [0, 0, 128, 255, 255]);
     }
 
     #[test]
     fn auto_level_moves_the_mean_to_the_middle() {
         // Mean 75 of 50..=150 is a quarter in, so gamma is a half.
-        let f = auto_level(&image(&[gray(50), gray(50), gray(50), gray(150)]));
+        let f = auto_level(&[gray(50), gray(50), gray(50), gray(150)]);
         assert_eq!(f(gray(75)), gray(128));
     }
 
     #[test]
     fn auto_level_treats_channels_apart() {
-        let f = auto_level(&image(&[Rgba::new(0, 50, 100, 9), Rgba::new(255, 150, 200, 9)]));
+        let f = auto_level(&[Rgba::new(0, 50, 100, 9), Rgba::new(255, 150, 200, 9)]);
         assert_eq!(f(Rgba::new(0, 150, 100, 9)), Rgba::new(0, 255, 0, 9));
     }
 
     #[test]
     fn auto_level_leaves_an_image_without_range_alone() {
-        assert_eq!(auto_level(&image(&[MIXED, MIXED]))(MIXED), MIXED);
+        assert_eq!(auto_level(&[MIXED, MIXED])(MIXED), MIXED);
     }
 
     #[test]
@@ -252,7 +245,7 @@ mod tests {
         for (common, rare) in [(100, 102), (102, 100)] {
             let mut colors = vec![gray(common); 99];
             colors.push(gray(rare));
-            assert_eq!(auto_level(&image(&colors))(gray(101)), gray(128));
+            assert_eq!(auto_level(&colors)(gray(101)), gray(128));
         }
     }
 
@@ -261,7 +254,7 @@ mod tests {
         let mut colors = vec![gray(0)];
         colors.extend(vec![gray(100); 99]);
         colors.extend(vec![gray(200); 100]);
-        assert_eq!(auto_level(&image(&colors))(gray(100)), gray(0));
+        assert_eq!(auto_level(&colors)(gray(100)), gray(0));
     }
 
     #[test]
@@ -269,7 +262,7 @@ mod tests {
         let mut colors = vec![gray(100); 500];
         colors.extend(vec![gray(200); 500]);
         colors.extend([gray(0), gray(255)]);
-        let f = auto_level(&image(&colors));
+        let f = auto_level(&colors);
         assert_eq!((f(gray(100)), f(gray(200))), (gray(0), gray(255)));
     }
 }

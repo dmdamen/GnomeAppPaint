@@ -1,6 +1,7 @@
 //! A rectangle of pixels.
 
 use crate::color::Rgba;
+use crate::selection::Selection;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -71,6 +72,40 @@ impl Image {
         for p in &mut self.pixels {
             *p = f(*p);
         }
+    }
+
+    /// Makes the pixels transparent for which the mask, of the same size, says
+    /// `selected`.
+    pub(crate) fn clear(&mut self, mask: &Selection, selected: bool) {
+        for (pixel, m) in self.pixels.iter_mut().zip(mask.mask()) {
+            if *m == selected {
+                *pixel = Rgba::TRANSPARENT;
+            }
+        }
+    }
+
+    /// A copy of the box with its left top corner at (x, y), which must lie
+    /// inside the image.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Image {
+        let row = |y: u32| &self.pixels[(y * self.width + x) as usize..][..width as usize];
+        Image { width, height, pixels: (y..y + height).flat_map(row).copied().collect() }
+    }
+
+    /// A copy that fits in `max_width` × `max_height`, never enlarged.
+    pub fn thumbnail(&self, max_width: u32, max_height: u32) -> Image {
+        let scale =
+            (f64::from(max_width) / f64::from(self.width)).min(f64::from(max_height) / f64::from(self.height)).min(1.0);
+        let size = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+        let mut small = Image::new(size(self.width), size(self.height), Rgba::TRANSPARENT);
+        for y in 0..small.height {
+            for x in 0..small.width {
+                let from = (x * self.width / small.width, y * self.height / small.height);
+                if let Some(color) = self.get(from.0 as i32, from.1 as i32) {
+                    small.set(x as i32, y as i32, color);
+                }
+            }
+        }
+        small
     }
 
     pub fn flip_horizontal(&mut self) {
@@ -193,5 +228,50 @@ mod tests {
         img.rotate_counter_clockwise();
         assert_eq!((img.width(), img.height()), (2, 3));
         assert_eq!(reds(&img), vec![3, 6, 2, 5, 1, 4]);
+    }
+
+    #[test]
+    fn thumbnails_fit_the_box_and_keep_the_shape() {
+        let mut image = Image::new(80, 40, Rgba::WHITE);
+        for y in 0..40 {
+            for x in 40..80 {
+                image.set(x, y, Rgba::BLACK);
+            }
+        }
+        let t = image.thumbnail(20, 20);
+        assert_eq!((t.width(), t.height()), (20, 10));
+        assert_eq!((t.get(9, 9), t.get(10, 0)), (Some(Rgba::WHITE), Some(Rgba::BLACK)));
+        let tall = Image::new(40, 80, Rgba::WHITE).thumbnail(20, 20);
+        assert_eq!((tall.width(), tall.height()), (10, 20));
+    }
+
+    #[test]
+    fn thumbnails_sample_every_row() {
+        let mut image = Image::new(40, 80, Rgba::WHITE);
+        for y in 40..80 {
+            for x in 0..40 {
+                image.set(x, y, Rgba::BLACK);
+            }
+        }
+        let t = image.thumbnail(20, 20);
+        let column: Vec<_> = (0..20).map(|y| t.get(5, y).unwrap()).collect();
+        assert_eq!(column, [[Rgba::WHITE; 10], [Rgba::BLACK; 10]].concat());
+    }
+
+    #[test]
+    fn thumbnails_never_enlarge_or_vanish() {
+        let small = Image::new(3, 2, Rgba::WHITE).thumbnail(20, 20);
+        assert_eq!((small.width(), small.height()), (3, 2));
+        let wide = Image::new(1000, 1, Rgba::WHITE).thumbnail(20, 20);
+        assert_eq!((wide.width(), wide.height()), (20, 1));
+        let tall = Image::new(1, 1000, Rgba::WHITE).thumbnail(20, 20);
+        assert_eq!((tall.width(), tall.height()), (1, 20));
+    }
+
+    #[test]
+    fn crops_to_a_box() {
+        let c = sample().crop(1, 0, 2, 2);
+        assert_eq!((c.width(), c.height(), reds(&c)), (2, 2, vec![2, 3, 5, 6]));
+        assert_eq!(reds(&sample().crop(0, 1, 1, 1)), [4]);
     }
 }

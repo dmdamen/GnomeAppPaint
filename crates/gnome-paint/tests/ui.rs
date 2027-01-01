@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gnome_paint::file;
 use gnome_paint::window::{NEW_SIZE, PaintWindow, from_gdk, to_gdk};
-use gnome_paint_core::{BlendMode, Image, Rgba, ShapeStyle, Tool};
+use gnome_paint_core::{BlendMode, CombineMode, Image, Rgba, ShapeStyle, Tool};
 use gtk::{cairo, gdk};
 
 const RED: Rgba = Rgba::new(255, 0, 0, 255);
@@ -73,17 +73,29 @@ fn layer_names(w: &PaintWindow) -> Vec<String> {
     let mut names = Vec::new();
     let mut i = 0;
     while let Some(row) = w.layers.row_at_index(i) {
-        let row_box = row.child().unwrap();
-        let label = row_box.last_child().and_downcast::<gtk::Label>().unwrap();
-        names.push(label.label().to_string());
+        names.push(in_row::<gtk::Label>(&row).label().to_string());
         i += 1;
     }
     names
 }
 
-fn visible_check(w: &PaintWindow, row: i32) -> gtk::CheckButton {
-    let row = w.layers.row_at_index(row).unwrap();
-    row.child().unwrap().first_child().and_downcast::<gtk::CheckButton>().unwrap()
+/// The first `T` inside a layer row.
+fn in_row<T: IsA<gtk::Widget>>(row: &gtk::ListBoxRow) -> T {
+    descendants(row.upcast_ref()).into_iter().find_map(|c| c.downcast::<T>().ok()).expect("in the layer row")
+}
+
+fn visible_check(w: &PaintWindow, row: i32) -> gtk::ToggleButton {
+    in_row(&w.layers.row_at_index(row).unwrap())
+}
+
+/// Pixel (x, y) of the thumbnail in layer row `row`, as RGBA bytes.
+fn thumbnail_pixel(w: &PaintWindow, row: i32, x: usize, y: usize) -> [u8; 4] {
+    let picture: gtk::Picture = in_row(&w.layers.row_at_index(row).unwrap());
+    let texture = picture.paintable().and_downcast::<gdk::Texture>().unwrap();
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = downloader.download_bytes();
+    bytes[y * stride + x * 4..][..4].try_into().unwrap()
 }
 
 /// The open "Save Changes?" dialog, if any.
@@ -257,6 +269,401 @@ fn shapes_and_fill_through_the_canvas() {
     stroke(&w, (5, 5), (5, 5), false);
     assert_eq!(pixel(&w, 5, 5), RED);
     assert_eq!(pixel(&w, 20, 20), Rgba::WHITE);
+}
+
+fn tool_buttons_have_icons_and_names() {
+    let w = window();
+    let theme = gtk::IconTheme::for_display(&WidgetExt::display(&w.window));
+    for (tool, button) in &w.tools {
+        let icon = button.icon_name().expect("an icon");
+        assert!(theme.has_icon(&icon), "{icon} is missing");
+        assert_eq!(button.tooltip_text().unwrap(), tool.name());
+    }
+}
+
+fn only_the_options_of_the_tool_show() {
+    let w = window();
+    let shown = || (w.width.is_mapped(), w.shape_style.is_mapped(), w.tolerance.is_mapped(), w.combine.is_mapped());
+    for (tool, expected) in [
+        (Tool::Pencil, (false, false, false, false)),
+        (Tool::Brush, (true, false, false, false)),
+        (Tool::Ellipse, (true, true, false, false)),
+        (Tool::Fill, (false, false, true, false)),
+        (Tool::Lasso, (false, false, false, true)),
+        (Tool::MagicWand, (false, false, true, true)),
+    ] {
+        select_tool(&w, tool);
+        settle();
+        assert_eq!(shown(), expected, "{}", tool.name());
+        assert_eq!(w.tool_name.label(), tool.name());
+    }
+}
+
+fn layer_thumbnails_follow_the_picture() {
+    let w = window();
+    act(&w, "win.layer-add");
+    assert_eq!(thumbnail_pixel(&w, 0, 0, 0)[3], 0, "the new layer is empty");
+    assert_eq!(thumbnail_pixel(&w, 1, 0, 0), [255; 4]);
+    w.primary.set_rgba(&to_gdk(RED));
+    select_tool(&w, Tool::Fill);
+    stroke(&w, (5, 5), (5, 5), false);
+    assert_eq!(thumbnail_pixel(&w, 0, 0, 0), [RED.r, RED.g, RED.b, RED.a]);
+    assert_eq!(thumbnail_pixel(&w, 1, 0, 0), [255; 4]);
+    act(&w, "win.undo");
+    assert_eq!(thumbnail_pixel(&w, 0, 0, 0)[3], 0);
+}
+
+fn visibility_button_shows_an_eye() {
+    let w = window();
+    assert_eq!(visible_check(&w, 0).icon_name().unwrap(), "view-reveal-symbolic");
+    visible_check(&w, 0).set_active(false);
+    assert_eq!(visible_check(&w, 0).icon_name().unwrap(), "view-conceal-symbolic");
+}
+
+fn selected_bounds(w: &PaintWindow) -> Option<(u32, u32, u32, u32)> {
+    w.editor().doc.selection().and_then(|s| s.bounds())
+}
+
+fn selecting_on_the_canvas() {
+    let w = window();
+    let actions = ["deselect", "invert-selection", "erase-selection", "fill-selection", "crop-to-selection"];
+    assert!(actions.iter().all(|a| !w.is_action_enabled(a)));
+    select_tool(&w, Tool::RectangleSelect);
+    stroke(&w, (10, 20), (19, 24), false);
+    assert_eq!(selected_bounds(&w), Some((10, 20, 10, 5)));
+    assert!(actions.iter().all(|a| w.is_action_enabled(a)));
+    // Ctrl adds to it.
+    let (a, b) = (at(&w, 20, 20), at(&w, 29, 24));
+    w.canvas_press_with(a.0, a.1, gdk::BUTTON_PRIMARY, gdk::ModifierType::CONTROL_MASK);
+    w.canvas_drag(a, (b.0 - a.0, b.1 - a.1));
+    w.canvas_release();
+    assert_eq!(selected_bounds(&w), Some((10, 20, 20, 5)));
+    // Alt takes away.
+    w.canvas_press_with(a.0, a.1, gdk::BUTTON_PRIMARY, gdk::ModifierType::ALT_MASK);
+    w.canvas_drag(a, (b.0 - a.0, b.1 - a.1));
+    w.canvas_release();
+    assert_eq!(selected_bounds(&w), Some((10, 20, 10, 5)));
+    // And so does the option.
+    w.combine.set_selected(CombineMode::ALL.iter().position(|m| *m == CombineMode::Exclude).unwrap() as u32);
+    stroke(&w, (10, 20), (14, 24), false);
+    assert_eq!(selected_bounds(&w), Some((15, 20, 5, 5)));
+}
+
+fn edit_menu_works_on_the_selection() {
+    let w = window();
+    w.primary.set_rgba(&to_gdk(RED));
+    act(&w, "win.select-all");
+    assert_eq!(selected_bounds(&w), Some((0, 0, 800, 600)));
+    act(&w, "win.deselect");
+    assert_eq!(selected_bounds(&w), None);
+    select_tool(&w, Tool::RectangleSelect);
+    stroke(&w, (0, 0), (799, 99), false);
+    act(&w, "win.invert-selection");
+    assert_eq!(selected_bounds(&w), Some((0, 100, 800, 500)));
+    act(&w, "win.fill-selection");
+    assert_eq!((pixel(&w, 5, 99), pixel(&w, 5, 100)), (Rgba::WHITE, RED));
+    act(&w, "win.erase-selection");
+    assert_eq!((pixel(&w, 5, 99), pixel(&w, 5, 100)), (Rgba::WHITE, Rgba::TRANSPARENT));
+    stroke(&w, (0, 0), (9, 4), false);
+    act(&w, "win.crop-to-selection");
+    assert_eq!(w.status.label(), "10 × 5 · 100%");
+}
+
+fn editing_keys_leave_text_fields_alone() {
+    let w = window();
+    let controllers = w.window.observe_controllers();
+    let keys: Vec<String> = (0..controllers.n_items())
+        .filter_map(|i| controllers.item(i).and_downcast::<gtk::ShortcutController>())
+        // In the bubble phase a focused text field gets the key first.
+        .filter(|c| c.propagation_phase() == gtk::PropagationPhase::Bubble)
+        .flat_map(|c| (0..c.n_items()).filter_map(move |i| c.item(i).and_downcast::<gtk::Shortcut>()))
+        .map(|s| format!("{} {}", s.trigger().unwrap().to_str(), s.action().unwrap().to_str()))
+        .collect();
+    for expected in [
+        "Delete action(win.erase-selection)",
+        "BackSpace action(win.fill-selection)",
+        "<Control>a action(win.select-all)",
+        "<Control>x action(win.cut)",
+        "<Control>c action(win.copy)",
+        "<Control>v action(win.paste)",
+    ] {
+        assert!(keys.iter().any(|k| k == expected), "{expected} not in {keys:?}");
+    }
+}
+
+fn selection_outline_is_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("red.png");
+    write_png(&path, &Image::new(10, 10, RED));
+    let w = window();
+    w.open(&path);
+    settle();
+    const RED_ARGB: u32 = 0xFFFF_0000;
+    // The picture starts at (5, 5).
+    let mut s = render(&w, 20);
+    assert_eq!(surface_pixel(&mut s, 5, 5), RED_ARGB);
+    act(&w, "win.select-all");
+    let mut s = render(&w, 20);
+    for (x, y) in [(5, 9), (14, 9), (9, 5), (9, 14)] {
+        let p = surface_pixel(&mut s, x, y);
+        assert!(p == 0xFFFF_FFFF || p == 0xFF00_0000, "({x}, {y}) is {p:x}");
+    }
+    assert_eq!(surface_pixel(&mut s, 9, 9), RED_ARGB);
+    let edge: Vec<u32> = (5..15).map(|x| surface_pixel(&mut s, x, 5)).collect();
+    let stripes: Vec<u32> = (0..10).map(|i| if i % 8 < 4 { 0xFFFF_FFFF } else { 0xFF00_0000 }).collect();
+    assert_eq!(edge, stripes);
+    let side: Vec<u32> = (5..15).map(|y| surface_pixel(&mut s, 5, y)).collect();
+    assert_eq!(side, stripes);
+    // Also along a curve, which is made of very short lines.
+    select_tool(&w, Tool::EllipseSelect);
+    stroke(&w, (0, 0), (9, 9), false);
+    let mut s = render(&w, 20);
+    let all: Vec<u32> = (0..400).map(|i| surface_pixel(&mut s, i % 20, i / 20)).collect();
+    let count = |color| all.iter().filter(|p| **p == color).count();
+    assert!(count(0xFFFF_FFFF) > 5 && count(0xFF00_0000) > 5, "stripes along the curve");
+}
+
+fn selection_outline_follows_the_zoom() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("red.png");
+    write_png(&path, &Image::new(10, 10, RED));
+    let w = window();
+    w.open(&path);
+    settle();
+    select_tool(&w, Tool::RectangleSelect);
+    stroke(&w, (2, 2), (4, 4), false);
+    for _ in 0..10 {
+        if w.status.label().ends_with(" 200%") {
+            break;
+        }
+        act(&w, "win.zoom-in");
+    }
+    assert!(w.status.label().ends_with(" 200%"), "{}", w.status.label());
+    // The picture covers (10, 10) to (30, 30), the selection (14, 14) to (20, 20).
+    let mut s = render(&w, 40);
+    let mut is_red = |x, y| surface_pixel(&mut s, x, y) == 0xFFFF_0000;
+    assert!(!is_red(16, 14) && !is_red(14, 16) && !is_red(16, 20) && !is_red(20, 16), "on the edge");
+    assert!(is_red(12, 12) && is_red(11, 16) && is_red(17, 17) && is_red(22, 22), "off the edge");
+}
+
+/// Every (action, accel) in `menu` and the menus inside it.
+fn menu_accels(menu: &gtk::gio::MenuModel) -> Vec<(String, Option<String>)> {
+    let text = |i, name| menu.item_attribute_value(i, name, None).and_then(|v| v.get::<String>());
+    let mut found = Vec::new();
+    for i in 0..menu.n_items() {
+        if let Some(action) = text(i, "action") {
+            found.push((action, text(i, "accel")));
+        }
+        for link in ["section", "submenu"] {
+            found.extend(menu.item_link(i, link).iter().flat_map(menu_accels));
+        }
+    }
+    found
+}
+
+fn menu_shows_the_editing_keys() {
+    let w = window();
+    let button = descendants(w.window.upcast_ref())
+        .into_iter()
+        .filter_map(|c| c.downcast::<gtk::MenuButton>().ok())
+        .find(|b| b.is_primary())
+        .unwrap();
+    let accels = menu_accels(&button.menu_model().unwrap());
+    for (action, key) in [
+        ("win.cut", Some("<Control>x")),
+        ("win.paste", Some("<Control>v")),
+        ("win.erase-selection", Some("Delete")),
+        ("win.deselect", None),
+    ] {
+        assert!(accels.contains(&(action.into(), key.map(String::from))), "{action} in {accels:?}");
+    }
+}
+
+fn combine_modes_have_names() {
+    let w = window();
+    let names = w.combine.model().and_downcast::<gtk::StringList>().unwrap();
+    let names: Vec<String> = (0..names.n_items()).map(|i| names.string(i).unwrap().to_string()).collect();
+    assert_eq!(names, ["Replace", "Add", "Subtract", "Intersect", "Invert"]);
+}
+
+fn icon_buttons_have_an_icon_action_and_tooltip() {
+    let w = window();
+    let buttons: Vec<gtk::Button> =
+        descendants(w.window.upcast_ref()).into_iter().filter_map(|c| c.downcast().ok()).collect();
+    for (action, icon, tip) in [
+        ("win.undo", "edit-undo-symbolic", "Undo"),
+        ("win.layer-add", "list-add-symbolic", "Add New Layer"),
+        ("win.zoom-in", "zoom-in-symbolic", "Zoom In"),
+    ] {
+        let button = buttons.iter().find(|b| b.action_name().is_some_and(|a| a == action)).expect(action);
+        assert_eq!(button.icon_name().unwrap(), icon);
+        assert_eq!(button.tooltip_text().unwrap(), tip);
+    }
+}
+
+fn stage_points_map_to_the_canvas() {
+    let w = window();
+    let canvas = w.canvas.compute_bounds(&w.stage).unwrap();
+    let (left, top) = (f64::from(canvas.x()), f64::from(canvas.y()));
+    assert!(left > 0.0 && top > 0.0, "there is room around the picture");
+    assert_eq!(w.stage_to_canvas(left + 30.0, top + 40.0), (30.0, 40.0));
+    assert_eq!(w.stage_to_canvas(0.0, 0.0), (-left, -top));
+}
+
+/// Puts `image` on the clipboard the way another program would.
+fn foreign_copy(w: &PaintWindow, image: &Image) {
+    w.window.clipboard().set_texture(&gnome_paint::file::to_texture(image));
+}
+
+fn copy_cut_and_paste() {
+    let w = window();
+    for action in ["copy", "cut"] {
+        assert!(!w.is_action_enabled(action), "{action}");
+    }
+    w.primary.set_rgba(&to_gdk(RED));
+    select_tool(&w, Tool::RectangleSelect);
+    stroke(&w, (10, 20), (19, 24), false);
+    act(&w, "win.fill-selection");
+    act(&w, "win.copy");
+    assert_eq!(pixel(&w, 10, 20), RED);
+    act(&w, "win.cut");
+    assert_eq!(pixel(&w, 10, 20), Rgba::TRANSPARENT);
+    assert_eq!(selected_bounds(&w), None);
+    act(&w, "win.paste");
+    wait_until("it is pasted", || selected_bounds(&w).is_some());
+    assert_eq!(selected_bounds(&w), Some((10, 20, 10, 5)), "where it came from");
+    assert_eq!(pixel(&w, 10, 20), RED);
+    assert_eq!(w.editor().tool, Tool::MovePixels);
+    assert_eq!(w.tool_name.label(), Tool::MovePixels.name());
+    // It can be moved right away.
+    stroke(&w, (12, 22), (112, 22), false);
+    assert_eq!((pixel(&w, 10, 20), pixel(&w, 110, 20)), (Rgba::TRANSPARENT, RED));
+}
+
+fn pastes_pictures_from_other_programs() {
+    let w = window();
+    foreign_copy(&w, &Image::new(3, 2, RED));
+    act(&w, "win.paste");
+    wait_until("it is pasted", || selected_bounds(&w).is_some());
+    assert_eq!(selected_bounds(&w), Some((0, 0, 3, 2)));
+    assert_eq!((pixel(&w, 2, 1), pixel(&w, 3, 1)), (RED, Rgba::WHITE));
+}
+
+fn other_programs_get_the_copied_picture() {
+    let w = window();
+    select_tool(&w, Tool::RectangleSelect);
+    stroke(&w, (0, 0), (3, 1), false);
+    act(&w, "win.copy");
+    let content = w.window.clipboard().content().unwrap();
+    let texture = content.value(gdk::Texture::static_type()).unwrap().get::<gdk::Texture>().unwrap();
+    assert_eq!((texture.width(), texture.height()), (4, 2));
+    assert!(content.formats().union_serialize_mime_types().contain_mime_type("image/png"));
+}
+
+fn pasting_without_a_picture_says_so() {
+    let w = window();
+    w.window.clipboard().set_text("words");
+    act(&w, "win.paste");
+    wait_until("a message", || toasted(&w, "The clipboard holds no picture"));
+    assert!(!w.editor().doc.can_undo());
+}
+
+fn pasting_something_large_asks_first() {
+    let w = window();
+    w.secondary.set_rgba(&to_gdk(RED));
+    foreign_copy(&w, &Image::new(900, 10, Rgba::BLACK));
+    act(&w, "win.paste");
+    wait_until("the question", || alert(&w).is_some());
+    respond(&w, "cancel");
+    assert!(!w.editor().doc.can_undo());
+    act(&w, "win.paste");
+    wait_until("the question", || alert(&w).is_some());
+    respond(&w, "keep");
+    assert_eq!(w.status.label(), "800 × 600 · 100%");
+    assert_eq!(selected_bounds(&w), Some((0, 295, 800, 10)));
+    act(&w, "win.undo");
+    act(&w, "win.paste");
+    wait_until("the question", || alert(&w).is_some());
+    respond(&w, "expand");
+    assert_eq!(w.status.label(), "900 × 600 · 100%");
+    assert_eq!(selected_bounds(&w), Some((0, 0, 900, 10)));
+    assert_eq!((pixel(&w, 850, 5), pixel(&w, 850, 50)), (Rgba::BLACK, RED));
+    // One that is only too high asks as well; one of the same size does not.
+    foreign_copy(&w, &Image::new(10, 601, Rgba::BLACK));
+    act(&w, "win.paste");
+    wait_until("the question", || alert(&w).is_some());
+    respond(&w, "cancel");
+    foreign_copy(&w, &Image::new(900, 600, Rgba::BLACK));
+    act(&w, "win.paste");
+    wait_until("it is pasted", || selected_bounds(&w) == Some((0, 0, 900, 600)));
+}
+
+fn pastes_into_a_new_layer_or_picture() {
+    let w = window();
+    foreign_copy(&w, &Image::new(3, 2, RED));
+    act(&w, "win.paste-new-layer");
+    wait_until("it is pasted", || selected_bounds(&w).is_some());
+    assert_eq!(layer_names(&w), ["Layer 2", "Background"]);
+    assert_eq!(w.editor().doc.layers()[0].image.get(0, 0), Some(Rgba::WHITE));
+    assert_eq!(w.editor().doc.active_image().get(0, 0), Some(RED));
+    act(&w, "win.paste-new-image");
+    wait_until("the question about unsaved changes", || alert(&w).is_some());
+    respond(&w, "discard");
+    assert_eq!(w.status.label(), "3 × 2 · 100%");
+    assert_eq!(pixel(&w, 2, 1), RED);
+}
+
+fn arrow_keys_move_with_the_move_tools() {
+    let w = window();
+    select_tool(&w, Tool::RectangleSelect);
+    stroke(&w, (50, 50), (59, 59), false);
+    let none = gdk::ModifierType::empty();
+    assert!(!w.canvas_key(gdk::Key::Left, none), "not with this tool");
+    select_tool(&w, Tool::MoveSelection);
+    for (key, held, expected) in [
+        (gdk::Key::Left, none, (49, 50)),
+        (gdk::Key::Up, none, (49, 49)),
+        (gdk::Key::Right, gdk::ModifierType::CONTROL_MASK, (59, 49)),
+        (gdk::Key::Down, gdk::ModifierType::CONTROL_MASK, (59, 59)),
+    ] {
+        assert!(w.canvas_key(key, held));
+        assert_eq!(selected_bounds(&w), Some((expected.0, expected.1, 10, 10)));
+    }
+    assert!(!w.canvas_key(gdk::Key::a, none));
+}
+
+fn pressing_the_canvas_takes_the_keyboard_from_text_fields() {
+    let w = window();
+    select_tool(&w, Tool::Brush);
+    settle();
+    w.width.grab_focus();
+    assert!(!w.canvas.has_focus());
+    stroke(&w, (5, 5), (6, 6), false);
+    assert!(gtk::prelude::GtkWindowExt::focus(&w.window).is_some_and(|f| f == *w.canvas.upcast_ref::<gtk::Widget>()));
+    assert!(w.tools.iter().all(|(_, b)| !b.gets_focus_on_click()));
+}
+
+fn pointer_position_shows_over_the_picture() {
+    let w = window();
+    let p = at(&w, 12, 34);
+    w.canvas_motion(p.0, p.1);
+    assert_eq!(w.position.label(), "12, 34");
+    for (x, y) in [(-1, 5), (5, -1), (800, 5), (5, 600)] {
+        let p = at(&w, x, y);
+        w.canvas_motion(p.0, p.1);
+        assert_eq!(w.position.label(), "", "({x}, {y}) is outside");
+    }
+}
+
+fn layer_panel_collapses_in_a_narrow_window() {
+    let w = window();
+    assert!(!w.split.is_collapsed() && w.split.shows_sidebar());
+    w.window.set_default_size(500, 500);
+    wait_until("the panel collapses", || w.split.is_collapsed());
+    w.layers_toggle.set_active(true);
+    assert!(w.split.shows_sidebar());
+    w.layers_toggle.set_active(false);
+    assert!(!w.split.shows_sidebar());
 }
 
 // View ------------------------------------------------------------------------
@@ -679,6 +1086,32 @@ fn main() {
         ("swap_colors_swaps_the_buttons", swap_colors_swaps_the_buttons),
         ("every_tool_can_be_chosen", every_tool_can_be_chosen),
         ("shapes_and_fill_through_the_canvas", shapes_and_fill_through_the_canvas),
+        ("tool_buttons_have_icons_and_names", tool_buttons_have_icons_and_names),
+        ("only_the_options_of_the_tool_show", only_the_options_of_the_tool_show),
+        ("layer_thumbnails_follow_the_picture", layer_thumbnails_follow_the_picture),
+        ("visibility_button_shows_an_eye", visibility_button_shows_an_eye),
+        ("pointer_position_shows_over_the_picture", pointer_position_shows_over_the_picture),
+        ("layer_panel_collapses_in_a_narrow_window", layer_panel_collapses_in_a_narrow_window),
+        ("selecting_on_the_canvas", selecting_on_the_canvas),
+        ("edit_menu_works_on_the_selection", edit_menu_works_on_the_selection),
+        ("editing_keys_leave_text_fields_alone", editing_keys_leave_text_fields_alone),
+        ("selection_outline_is_drawn", selection_outline_is_drawn),
+        ("selection_outline_follows_the_zoom", selection_outline_follows_the_zoom),
+        ("menu_shows_the_editing_keys", menu_shows_the_editing_keys),
+        ("combine_modes_have_names", combine_modes_have_names),
+        ("icon_buttons_have_an_icon_action_and_tooltip", icon_buttons_have_an_icon_action_and_tooltip),
+        ("stage_points_map_to_the_canvas", stage_points_map_to_the_canvas),
+        ("copy_cut_and_paste", copy_cut_and_paste),
+        ("pastes_pictures_from_other_programs", pastes_pictures_from_other_programs),
+        ("other_programs_get_the_copied_picture", other_programs_get_the_copied_picture),
+        ("pasting_without_a_picture_says_so", pasting_without_a_picture_says_so),
+        ("pasting_something_large_asks_first", pasting_something_large_asks_first),
+        ("pastes_into_a_new_layer_or_picture", pastes_into_a_new_layer_or_picture),
+        ("arrow_keys_move_with_the_move_tools", arrow_keys_move_with_the_move_tools),
+        (
+            "pressing_the_canvas_takes_the_keyboard_from_text_fields",
+            pressing_the_canvas_takes_the_keyboard_from_text_fields,
+        ),
         ("zoom_changes_the_canvas_size", zoom_changes_the_canvas_size),
         ("canvas_draws_at_any_zoom", canvas_draws_at_any_zoom),
         ("image_menu_rotates_and_flips", image_menu_rotates_and_flips),

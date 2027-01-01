@@ -4,9 +4,16 @@ use crate::color::Rgba;
 use crate::document::Document;
 use crate::image::Image;
 use crate::raster::{self, Point, Shape};
+use crate::selection::{CombineMode, Selection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
+    RectangleSelect,
+    EllipseSelect,
+    Lasso,
+    MagicWand,
+    MovePixels,
+    MoveSelection,
     Pencil,
     Brush,
     Eraser,
@@ -18,11 +25,54 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] =
-        [Tool::Pencil, Tool::Brush, Tool::Eraser, Tool::Line, Tool::Rectangle, Tool::Ellipse, Tool::Fill, Tool::Picker];
+    pub const ALL: [Tool; 14] = [
+        Tool::RectangleSelect,
+        Tool::EllipseSelect,
+        Tool::Lasso,
+        Tool::MagicWand,
+        Tool::MovePixels,
+        Tool::MoveSelection,
+        Tool::Pencil,
+        Tool::Brush,
+        Tool::Eraser,
+        Tool::Line,
+        Tool::Rectangle,
+        Tool::Ellipse,
+        Tool::Fill,
+        Tool::Picker,
+    ];
+
+    /// Whether the line width matters to this tool.
+    pub fn uses_width(self) -> bool {
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Line | Tool::Rectangle | Tool::Ellipse)
+    }
+
+    pub fn uses_shape_style(self) -> bool {
+        matches!(self, Tool::Rectangle | Tool::Ellipse)
+    }
+
+    pub fn uses_tolerance(self) -> bool {
+        matches!(self, Tool::MagicWand | Tool::Fill)
+    }
+
+    /// Whether this tool moves what is selected.
+    pub fn moves(self) -> bool {
+        matches!(self, Tool::MovePixels | Tool::MoveSelection)
+    }
+
+    /// Whether this tool draws a new selection.
+    pub fn selects(self) -> bool {
+        matches!(self, Tool::RectangleSelect | Tool::EllipseSelect | Tool::Lasso | Tool::MagicWand)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
+            Tool::RectangleSelect => "Rectangle Select",
+            Tool::EllipseSelect => "Ellipse Select",
+            Tool::Lasso => "Lasso Select",
+            Tool::MagicWand => "Magic Wand",
+            Tool::MovePixels => "Move Selected Pixels",
+            Tool::MoveSelection => "Move Selection",
             Tool::Pencil => "Pencil",
             Tool::Brush => "Paintbrush",
             Tool::Eraser => "Eraser",
@@ -55,6 +105,29 @@ enum Ink {
     Replace(Rgba),
 }
 
+/// The keys held during a press.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Keys {
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// A selection being drawn.
+struct Selecting {
+    before: Option<Selection>,
+    trace: Vec<Point>,
+    mode: CombineMode,
+}
+
+/// Selected pixels being moved.
+struct Moving {
+    start: Point,
+    leave_copy: bool,
+    /// Where the pixels were; `None` until the pointer moves, so that a click
+    /// does nothing.
+    from: Option<Point>,
+}
+
 /// A drag in progress.
 struct Stroke {
     /// The active layer as it was when the drag began.
@@ -77,7 +150,11 @@ pub struct Editor {
     pub shape_style: ShapeStyle,
     /// Paint bucket tolerance, in percent.
     pub tolerance: u8,
+    /// What the selection tools do, unless a key says otherwise.
+    pub combine: CombineMode,
     stroke: Option<Stroke>,
+    selecting: Option<Selecting>,
+    moving: Option<Moving>,
 }
 
 impl Editor {
@@ -90,7 +167,10 @@ impl Editor {
             width: 2,
             shape_style: ShapeStyle::Outline,
             tolerance: 50,
+            combine: CombineMode::Replace,
             stroke: None,
+            selecting: None,
+            moving: None,
         }
     }
 
@@ -101,6 +181,12 @@ impl Editor {
     /// A button press at image pixel `p`. The secondary (right) button
     /// paints with the secondary colour.
     pub fn press(&mut self, p: Point, secondary: bool) {
+        self.press_with(p, secondary, Keys::default());
+    }
+
+    /// The same, with keys held: they change how selections combine, and Ctrl
+    /// leaves a copy of moved pixels.
+    pub fn press_with(&mut self, p: Point, secondary: bool, keys: Keys) {
         let (color, other) = if secondary { (self.secondary, self.primary) } else { (self.primary, self.secondary) };
         match self.tool {
             Tool::Picker => {
@@ -109,7 +195,7 @@ impl Editor {
                 }
             }
             Tool::Fill => {
-                let points = raster::flood(self.doc.active_image(), p, self.tolerance);
+                let points = raster::flood(self.doc.active_image(), p, self.tolerance, self.doc.selection());
                 if !points.is_empty() {
                     self.doc.checkpoint();
                     let image = self.doc.active_image_mut();
@@ -117,6 +203,17 @@ impl Editor {
                         let i = image.index(x, y).expect("flood stays inside");
                         image.pixels_mut()[i] = color.over(image.pixels()[i]);
                     }
+                }
+            }
+            Tool::MovePixels => self.moving = Some(Moving { start: p, leave_copy: keys.ctrl, from: None }),
+            tool if tool.selects() || tool.moves() => {
+                let mode = CombineMode::from_keys(keys.ctrl, keys.alt, secondary).unwrap_or(self.combine);
+                let selecting = Selecting { before: self.doc.selection().cloned(), trace: vec![p], mode };
+                if tool == Tool::MagicWand {
+                    let points = raster::flood(self.doc.active_image(), p, self.tolerance, None);
+                    self.doc.select(self.combined(&selecting, points));
+                } else {
+                    self.selecting = Some(selecting);
                 }
             }
             _ => {
@@ -131,13 +228,79 @@ impl Editor {
 
     /// The pointer moved to `p` with the button held.
     pub fn drag(&mut self, p: Point) {
-        if self.stroke.is_some() {
+        if let Some(mut selecting) = self.selecting.take() {
+            selecting.trace.push(p);
+            self.doc.show_selection(self.drawn_selection(&selecting));
+            self.selecting = Some(selecting);
+        } else if let Some(mut moving) = self.moving.take() {
+            let (dx, dy) = (p.0 - moving.start.0, p.1 - moving.start.1);
+            if moving.from.is_none() && (dx, dy) != (0, 0) {
+                self.doc.lift(moving.leave_copy);
+                moving.from = self.doc.lifted_at();
+            }
+            if let Some(from) = moving.from {
+                self.doc.move_lifted((from.0 + dx, from.1 + dy));
+            }
+            self.moving = Some(moving);
+        } else if self.stroke.is_some() {
             self.draw(p);
         }
     }
 
     pub fn release(&mut self) {
+        if let Some(selecting) = self.selecting.take() {
+            let drawn = self.drawn_selection(&selecting);
+            self.doc.show_selection(selecting.before);
+            self.doc.select(drawn);
+        }
+        self.moving = None;
         self.stroke = None;
+    }
+
+    /// Moves what is selected by (dx, dy), as the arrow keys do. Returns
+    /// whether the chosen tool moves anything.
+    pub fn nudge(&mut self, dx: i32, dy: i32) -> bool {
+        if self.tool.moves() {
+            self.press((0, 0), false);
+            self.drag((dx, dy));
+            self.release();
+        }
+        self.tool.moves()
+    }
+
+    /// The selection that the drag so far makes.
+    fn drawn_selection(&self, selecting: &Selecting) -> Option<Selection> {
+        let (from, to) = (selecting.trace[0], selecting.trace[selecting.trace.len() - 1]);
+        if self.tool == Tool::MoveSelection {
+            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+            if (dx, dy) == (0, 0) {
+                return selecting.before.clone();
+            }
+            let everything = || Selection::full(self.doc.width(), self.doc.height());
+            return selecting.before.clone().unwrap_or_else(everything).shifted(dx, dy);
+        }
+        let boxed = |shape| {
+            let (outline, inside) = raster::shape(shape, from, to, 1);
+            outline.into_iter().chain(inside).collect()
+        };
+        let points = match self.tool {
+            // A click selects nothing.
+            _ if selecting.trace.len() == 1 => Vec::new(),
+            Tool::RectangleSelect => boxed(Shape::Rectangle),
+            Tool::EllipseSelect => boxed(Shape::Ellipse),
+            _ => raster::polygon(&selecting.trace, self.doc.width(), self.doc.height()),
+        };
+        self.combined(selecting, points)
+    }
+
+    fn combined(&self, selecting: &Selecting, points: Vec<Point>) -> Option<Selection> {
+        let new = Selection::from_points(self.doc.width(), self.doc.height(), points);
+        let before = selecting.before.as_ref();
+        // Combining with nothing leaves the selection as it was.
+        if new.is_empty() && selecting.mode != CombineMode::Replace {
+            return before.cloned();
+        }
+        new.combine(before, selecting.mode)
     }
 
     fn draw(&mut self, p: Point) {
@@ -189,10 +352,10 @@ impl Editor {
     }
 
     fn plot(&mut self, stroke: &mut Stroke, points: impl IntoIterator<Item = Point>, ink: Ink) {
-        let image = self.doc.active_image_mut();
+        let (image, selection) = self.doc.paintable();
         for (x, y) in points {
             let Some(i) = image.index(x, y) else { continue };
-            if stroke.painted[i] {
+            if stroke.painted[i] || selection.is_some_and(|s| !s.mask()[i]) {
                 continue;
             }
             stroke.painted[i] = true;
@@ -241,7 +404,22 @@ mod tests {
         let names: Vec<_> = Tool::ALL.iter().map(|t| t.name()).collect();
         assert_eq!(
             names,
-            ["Pencil", "Paintbrush", "Eraser", "Line", "Rectangle", "Ellipse", "Paint Bucket", "Color Picker"]
+            [
+                "Rectangle Select",
+                "Ellipse Select",
+                "Lasso Select",
+                "Magic Wand",
+                "Move Selected Pixels",
+                "Move Selection",
+                "Pencil",
+                "Paintbrush",
+                "Eraser",
+                "Line",
+                "Rectangle",
+                "Ellipse",
+                "Paint Bucket",
+                "Color Picker"
+            ]
         );
     }
 
@@ -442,5 +620,200 @@ mod tests {
         e.press((0, 0), false);
         assert_eq!(e.doc.layers()[1].image.get(0, 0), Some(RED));
         assert_eq!(e.doc.layers()[0].image.get(0, 0), Some(Rgba::WHITE));
+    }
+
+    #[test]
+    fn tools_know_which_options_they_use() {
+        let using = |f: fn(Tool) -> bool| Tool::ALL.into_iter().filter(|t| f(*t)).collect::<Vec<_>>();
+        assert_eq!(using(Tool::uses_width), [Tool::Brush, Tool::Eraser, Tool::Line, Tool::Rectangle, Tool::Ellipse]);
+        assert_eq!(using(Tool::uses_shape_style), [Tool::Rectangle, Tool::Ellipse]);
+        assert_eq!(using(Tool::uses_tolerance), [Tool::MagicWand, Tool::Fill]);
+        assert_eq!(using(Tool::selects), [Tool::RectangleSelect, Tool::EllipseSelect, Tool::Lasso, Tool::MagicWand]);
+    }
+
+    fn selected(e: &Editor) -> Vec<Point> {
+        let Some(s) = e.doc.selection() else { return Vec::new() };
+        (0..8).flat_map(|y| (0..8).map(move |x| (x, y))).filter(|p| s.contains(*p)).collect()
+    }
+
+    fn drag(e: &mut Editor, trace: &[Point], secondary: bool, keys: Keys) {
+        e.press_with(trace[0], secondary, keys);
+        trace[1..].iter().for_each(|p| e.drag(*p));
+        e.release();
+    }
+
+    const PLAIN: Keys = Keys { ctrl: false, alt: false };
+    const CTRL: Keys = Keys { ctrl: true, alt: false };
+    const ALT: Keys = Keys { ctrl: false, alt: true };
+
+    #[test]
+    fn rectangle_select_includes_both_corners() {
+        let mut e = editor(Tool::RectangleSelect);
+        drag(&mut e, &[(3, 2), (7, 7), (1, 1)], false, PLAIN);
+        assert_eq!(selected(&e), [(1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (3, 2)]);
+        assert_eq!(e.doc.undo_steps(), 1);
+        assert_eq!(count(&e, Rgba::WHITE), 64, "selecting paints nothing");
+    }
+
+    #[test]
+    fn selection_shows_while_dragging() {
+        let mut e = editor(Tool::RectangleSelect);
+        e.press((0, 0), false);
+        e.drag((1, 0));
+        assert_eq!(selected(&e), [(0, 0), (1, 0)]);
+        e.drag((0, 0));
+        e.drag((2, 0));
+        assert_eq!(selected(&e), [(0, 0), (1, 0), (2, 0)]);
+        assert_eq!(e.doc.undo_steps(), 0);
+        e.release();
+        assert_eq!(e.doc.undo_steps(), 1);
+        e.doc.undo();
+        assert_eq!(selected(&e), []);
+    }
+
+    #[test]
+    fn ellipse_select_leaves_the_corners_out() {
+        let mut e = editor(Tool::EllipseSelect);
+        drag(&mut e, &[(0, 0), (7, 7)], false, PLAIN);
+        let s = selected(&e);
+        assert!(s.contains(&(4, 4)) && s.contains(&(0, 4)) && !s.contains(&(0, 0)) && !s.contains(&(7, 7)));
+    }
+
+    #[test]
+    fn lasso_follows_the_whole_trace() {
+        let mut e = editor(Tool::Lasso);
+        drag(&mut e, &[(0, 0), (2, 0), (2, 2), (0, 2)], false, PLAIN);
+        assert_eq!(selected(&e), [(0, 0), (1, 0), (0, 1), (1, 1)]);
+    }
+
+    #[test]
+    fn magic_wand_selects_similar_pixels_at_once() {
+        let mut e = editor(Tool::MagicWand);
+        e.tolerance = 0;
+        for y in 0..8 {
+            e.doc.active_image_mut().set(2, y, RED);
+        }
+        e.press((0, 0), false);
+        assert_eq!(selected(&e).len(), 16);
+        e.release();
+        assert_eq!(e.doc.undo_steps(), 1);
+        // It looks past the selection it already has.
+        e.press_with((5, 5), false, CTRL);
+        assert_eq!(selected(&e).len(), 56);
+    }
+
+    #[test]
+    fn a_click_deselects() {
+        let mut e = editor(Tool::RectangleSelect);
+        drag(&mut e, &[(0, 0), (1, 1)], false, PLAIN);
+        drag(&mut e, &[(5, 5)], false, PLAIN);
+        assert_eq!(selected(&e), []);
+        assert_eq!(e.doc.undo_steps(), 2);
+        drag(&mut e, &[(5, 5)], false, PLAIN);
+        assert_eq!(e.doc.undo_steps(), 2);
+    }
+
+    #[test]
+    fn a_click_or_miss_while_combining_changes_nothing() {
+        let mut e = editor(Tool::RectangleSelect);
+        drag(&mut e, &[(0, 0), (1, 0)], false, PLAIN);
+        drag(&mut e, &[(5, 5)], false, CTRL);
+        drag(&mut e, &[(20, 20), (25, 25)], true, ALT);
+        assert_eq!(selected(&e), [(0, 0), (1, 0)]);
+        assert_eq!(e.doc.undo_steps(), 1);
+    }
+
+    #[test]
+    fn keys_win_from_the_chosen_combine_mode() {
+        let mut e = editor(Tool::RectangleSelect);
+        drag(&mut e, &[(0, 0), (1, 0)], false, PLAIN);
+        drag(&mut e, &[(1, 0), (2, 0)], false, ALT);
+        assert_eq!(selected(&e), [(0, 0)]);
+        e.combine = CombineMode::Union;
+        drag(&mut e, &[(2, 0), (3, 0)], false, PLAIN);
+        assert_eq!(selected(&e), [(0, 0), (2, 0), (3, 0)]);
+    }
+
+    #[test]
+    fn painting_stays_inside_the_selection() {
+        for (tool, painted) in [(Tool::Pencil, 2), (Tool::Brush, 2), (Tool::Line, 2), (Tool::Fill, 4)] {
+            let mut e = editor(Tool::RectangleSelect);
+            drag(&mut e, &[(2, 2), (3, 3)], false, PLAIN);
+            e.tool = tool;
+            drag(&mut e, &[(2, 2), (7, 2)], false, PLAIN);
+            assert_eq!(count(&e, RED), painted, "{tool:?}");
+        }
+        let mut e = editor(Tool::RectangleSelect);
+        drag(&mut e, &[(2, 2), (3, 3)], false, PLAIN);
+        e.tool = Tool::Fill;
+        e.press((0, 0), false);
+        assert_eq!(count(&e, RED), 0, "a fill outside the selection");
+    }
+
+    fn reds(e: &Editor) -> Vec<Point> {
+        (0..8)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .filter(|p| e.doc.active_image().get(p.0, p.1) == Some(RED))
+            .collect()
+    }
+
+    fn with_red_dot_selected(tool: Tool) -> Editor {
+        let mut e = editor(Tool::RectangleSelect);
+        e.doc.active_image_mut().set(1, 1, RED);
+        drag(&mut e, &[(1, 1), (2, 1)], false, PLAIN);
+        e.tool = tool;
+        e
+    }
+
+    #[test]
+    fn move_pixels_takes_the_selection_along() {
+        let mut e = with_red_dot_selected(Tool::MovePixels);
+        drag(&mut e, &[(5, 5), (6, 6), (7, 7)], false, PLAIN);
+        assert_eq!((reds(&e), selected(&e)), (vec![(3, 3)], vec![(3, 3), (4, 3)]));
+        assert_eq!(e.doc.undo_steps(), 2, "one for the whole drag");
+        drag(&mut e, &[(0, 0), (-1, 0)], false, PLAIN);
+        assert_eq!((reds(&e), selected(&e)), (vec![(2, 3)], vec![(2, 3), (3, 3)]));
+        assert_eq!(e.doc.undo_steps(), 3);
+    }
+
+    #[test]
+    fn move_pixels_with_ctrl_leaves_a_copy() {
+        let mut e = with_red_dot_selected(Tool::MovePixels);
+        drag(&mut e, &[(5, 5), (5, 6)], false, CTRL);
+        assert_eq!(reds(&e), [(1, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn a_click_moves_nothing() {
+        for tool in [Tool::MovePixels, Tool::MoveSelection] {
+            let mut e = editor(tool);
+            drag(&mut e, &[(5, 5)], false, PLAIN);
+            drag(&mut e, &[(5, 5), (5, 5)], false, PLAIN);
+            assert_eq!((e.doc.undo_steps(), selected(&e).len()), (0, 0), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn move_selection_leaves_the_pixels() {
+        let mut e = with_red_dot_selected(Tool::MoveSelection);
+        drag(&mut e, &[(5, 5), (0, 0), (6, 7)], false, PLAIN);
+        assert_eq!((reds(&e), selected(&e)), (vec![(1, 1)], vec![(2, 3), (3, 3)]));
+        assert_eq!(e.doc.undo_steps(), 2);
+        let mut e = editor(Tool::MoveSelection);
+        drag(&mut e, &[(0, 0), (6, 7)], false, PLAIN);
+        assert_eq!(selected(&e), [(6, 7), (7, 7)], "without a selection it moves all of it");
+    }
+
+    #[test]
+    fn nudging_works_with_the_move_tools_only() {
+        let mut e = with_red_dot_selected(Tool::MovePixels);
+        assert!(e.nudge(2, 1));
+        assert_eq!(reds(&e), [(3, 2)]);
+        e.tool = Tool::MoveSelection;
+        assert!(e.nudge(-1, 0));
+        assert_eq!((reds(&e), selected(&e)), (vec![(3, 2)], vec![(2, 2), (3, 2)]));
+        e.tool = Tool::Brush;
+        assert!(!e.nudge(1, 0));
+        assert_eq!(e.doc.undo_steps(), 3);
     }
 }

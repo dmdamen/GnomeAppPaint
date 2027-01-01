@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gnome_paint_core::{BlendMode, Document, Editor, Image, Rgba, ShapeStyle, Tool, View, adjust};
+use gnome_paint_core::{
+    BlendMode, CombineMode, Document, Editor, Image, Keys, Piece, Rgba, Selection, ShapeStyle, Tool, View, adjust,
+};
 use gtk::{cairo, gdk, gio, glib};
 
 use crate::adjustments::ADJUSTMENTS;
-use crate::file;
+use crate::resources;
+use crate::{clipboard, file};
 
 /// Size of a new picture.
 pub const NEW_SIZE: (u32, u32) = (800, 600);
@@ -20,6 +23,64 @@ const SHAPE_STYLES: [(ShapeStyle, &str); 3] = [
     (ShapeStyle::Filled, "Filled"),
     (ShapeStyle::OutlineAndFill, "Outline and Fill"),
 ];
+
+fn combine_name(mode: CombineMode) -> &'static str {
+    match mode {
+        CombineMode::Replace => "Replace",
+        CombineMode::Union => "Add",
+        CombineMode::Exclude => "Subtract",
+        CombineMode::Intersect => "Intersect",
+        CombineMode::Xor => "Invert",
+    }
+}
+
+/// Keys that a focused text field must be able to use first; as application
+/// shortcuts they would never reach it.
+const EDITING_SHORTCUTS: [(&str, &str); 6] = [
+    ("<Control>a", "win.select-all"),
+    ("<Control>x", "win.cut"),
+    ("<Control>c", "win.copy"),
+    ("<Control>v", "win.paste"),
+    ("Delete", "win.erase-selection"),
+    ("BackSpace", "win.fill-selection"),
+];
+
+/// Where a paste goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteInto {
+    Layer,
+    NewLayer,
+}
+
+/// Largest size of a layer thumbnail.
+const THUMBNAIL: (u32, u32) = (48, 36);
+
+fn tool_icon(tool: Tool) -> &'static str {
+    match tool {
+        Tool::RectangleSelect => "gnome-paint-rectangle-select-symbolic",
+        Tool::EllipseSelect => "gnome-paint-ellipse-select-symbolic",
+        Tool::Lasso => "gnome-paint-lasso-symbolic",
+        Tool::MagicWand => "gnome-paint-magic-wand-symbolic",
+        Tool::MovePixels => "gnome-paint-move-pixels-symbolic",
+        Tool::MoveSelection => "gnome-paint-move-selection-symbolic",
+        Tool::Pencil => "gnome-paint-pencil-symbolic",
+        Tool::Brush => "gnome-paint-brush-symbolic",
+        Tool::Eraser => "gnome-paint-eraser-symbolic",
+        Tool::Line => "gnome-paint-line-symbolic",
+        Tool::Rectangle => "gnome-paint-rectangle-symbolic",
+        Tool::Ellipse => "gnome-paint-ellipse-symbolic",
+        Tool::Fill => "gnome-paint-fill-symbolic",
+        Tool::Picker => "color-select-symbolic",
+    }
+}
+
+fn eye_icon(visible: bool) -> &'static str {
+    if visible { "view-reveal-symbolic" } else { "view-conceal-symbolic" }
+}
+
+fn icon_button(icon: &str, action: &str, tip: &str) -> gtk::Button {
+    gtk::Button::builder().icon_name(icon).action_name(action).tooltip_text(tip).css_classes(["flat"]).build()
+}
 
 fn blend_name(mode: BlendMode) -> &'static str {
     match mode {
@@ -54,7 +115,12 @@ const DOCUMENT_ACTIONS: &[Action<Document>] = &[
     ("invert", |d| d.adjust(Rgba::inverted)),
     ("black-and-white", |d| d.adjust(Rgba::gray)),
     ("sepia", |d| d.adjust(adjust::sepia())),
-    ("auto-level", |d| d.adjust(adjust::auto_level(d.active_image()))),
+    ("auto-level", |d| d.adjust(adjust::auto_level(&d.selected_colors()))),
+    ("select-all", Document::select_all),
+    ("deselect", Document::deselect),
+    ("invert-selection", Document::invert_selection),
+    ("erase-selection", Document::erase_selection),
+    ("crop-to-selection", Document::crop_to_selection),
     ("layer-add", Document::add_layer),
     ("layer-delete", Document::delete_layer),
     ("layer-duplicate", Document::duplicate_layer),
@@ -85,11 +151,28 @@ pub struct Inner {
     pub secondary: gtk::ColorDialogButton,
     pub width: gtk::SpinButton,
     pub shape_style: gtk::DropDown,
+    /// Name of the chosen tool, before its options.
+    pub tool_name: gtk::Label,
+    tool_image: gtk::Image,
+    /// What a new selection does to the old one.
+    pub combine: gtk::DropDown,
+    combine_option: gtk::Box,
+    width_option: gtk::Box,
+    shape_option: gtk::Box,
+    tolerance_option: gtk::Box,
     pub tolerance: gtk::SpinButton,
     pub layers: gtk::ListBox,
     pub opacity: gtk::Scale,
     pub blend: gtk::DropDown,
+    thumbnails: RefCell<Vec<gtk::Picture>>,
+    /// The canvas, with the layer panel beside or over it.
+    pub split: adw::OverlaySplitView,
+    pub layers_toggle: gtk::ToggleButton,
+    /// Where the pointer is on the picture.
+    pub position: gtk::Label,
     pub status: gtk::Label,
+    /// The area around the canvas; strokes may start here.
+    pub stage: adw::Bin,
     state: RefCell<State>,
     /// Set while widgets are being updated from the document, so their
     /// change handlers do not write back.
@@ -109,6 +192,9 @@ impl Deref for PaintWindow {
 
 impl PaintWindow {
     pub fn new() -> PaintWindow {
+        if let Some(display) = gdk::Display::default() {
+            resources::load(&display);
+        }
         let title = adw::WindowTitle::new("", "");
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         for (icon, action, tip) in [
@@ -117,72 +203,130 @@ impl PaintWindow {
             ("edit-undo-symbolic", "win.undo", "Undo"),
             ("edit-redo-symbolic", "win.redo", "Redo"),
         ] {
-            let button = gtk::Button::builder().icon_name(icon).action_name(action).tooltip_text(tip).build();
-            header.pack_start(&button);
+            header.pack_start(&icon_button(icon, action, tip));
         }
-        let menu = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&main_menu()).build();
-        header.pack_end(&menu);
-        for (icon, action, tip) in
-            [("zoom-in-symbolic", "win.zoom-in", "Zoom In"), ("zoom-out-symbolic", "win.zoom-out", "Zoom Out")]
-        {
-            let button = gtk::Button::builder().icon_name(icon).action_name(action).tooltip_text(tip).build();
-            header.pack_end(&button);
-        }
-
-        // Tool options, like Paint.NET's toolbar.
-        let primary = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-        primary.set_tooltip_text(Some("Primary color (left button)"));
-        let secondary = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-        secondary.set_tooltip_text(Some("Secondary color (right button)"));
-        let swap = gtk::Button::builder()
-            .icon_name("object-flip-horizontal-symbolic")
-            .action_name("win.swap-colors")
-            .tooltip_text("Swap colors")
+        let menu = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .menu_model(&main_menu())
+            .tooltip_text("Main Menu")
+            .primary(true)
             .build();
+        header.pack_end(&menu);
+        let layers_toggle =
+            gtk::ToggleButton::builder().icon_name("sidebar-show-right-symbolic").tooltip_text("Layers").build();
+        header.pack_end(&layers_toggle);
+
+        // The chosen tool and its options, like Paint.NET's toolbar.
         let width = gtk::SpinButton::with_range(1.0, 200.0, 1.0);
         let shape_style = gtk::DropDown::from_strings(&SHAPE_STYLES.map(|(_, n)| n));
         let tolerance = gtk::SpinButton::with_range(0.0, 100.0, 1.0);
+        let tool_image = gtk::Image::new();
+        let tool_name = gtk::Label::builder().css_classes(["heading"]).margin_end(12).build();
+        // As high as its tallest option, so the canvas stays put.
         let options =
-            gtk::Box::builder().spacing(6).margin_start(6).margin_end(6).margin_top(4).margin_bottom(4).build();
-        for (label, widget) in [
-            (None, primary.upcast_ref::<gtk::Widget>()),
-            (None, swap.upcast_ref()),
-            (None, secondary.upcast_ref()),
-            (Some("Width"), width.upcast_ref()),
-            (Some("Shapes"), shape_style.upcast_ref()),
-            (Some("Tolerance %"), tolerance.upcast_ref()),
-        ] {
-            if let Some(label) = label {
-                options.append(&gtk::Label::builder().label(label).margin_start(12).build());
-            }
-            options.append(widget);
-        }
+            gtk::Box::builder().spacing(6).margin_start(14).margin_end(6).margin_bottom(6).height_request(34).build();
+        options.append(&tool_image);
+        options.append(&tool_name);
+        let option = |label: &str, widget: &gtk::Widget| {
+            let option = gtk::Box::builder().spacing(6).margin_end(12).build();
+            option.append(&gtk::Label::builder().label(label).css_classes(["dim-label"]).build());
+            option.append(widget);
+            options.append(&option);
+            option
+        };
+        let combine = gtk::DropDown::from_strings(&CombineMode::ALL.map(combine_name));
+        combine.set_tooltip_text(Some("Ctrl adds to the selection, Alt takes away"));
+        let combine_option = option("Selection", combine.upcast_ref());
+        let width_option = option("Width", width.upcast_ref());
+        let shape_option = option("Style", shape_style.upcast_ref());
+        let tolerance_option = option("Tolerance %", tolerance.upcast_ref());
+        let options_bar = gtk::ScrolledWindow::builder()
+            .child(&options)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .build();
 
-        // Tools.
-        let tool_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).margin_start(6).build();
+        // Tools, with the colors under them.
+        let tool_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_bottom(6)
+            .build();
         let mut tools: Vec<(Tool, gtk::ToggleButton)> = Vec::new();
-        for tool in Tool::ALL {
-            let button = gtk::ToggleButton::builder().label(tool.name()).build();
+        let tool_grid = gtk::Grid::builder().row_spacing(2).column_spacing(2).build();
+        tool_box.append(&tool_grid);
+        for (i, tool) in (0..).zip(Tool::ALL) {
+            let button = gtk::ToggleButton::builder()
+                .icon_name(tool_icon(tool))
+                .tooltip_text(tool.name())
+                // So that the arrow keys keep going to the canvas.
+                .focus_on_click(false)
+                .css_classes(["flat", "tool-button"])
+                .halign(gtk::Align::Center)
+                .build();
             if let Some((_, first)) = tools.first() {
                 button.set_group(Some(first));
             }
-            tool_box.append(&button);
+            tool_grid.attach(&button, i % 2, i / 2, 1, 1);
             tools.push((tool, button));
         }
+        let color_well = |tip: &str| {
+            let well = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
+            well.set_tooltip_text(Some(tip));
+            well.add_css_class("color-well");
+            well
+        };
+        let primary = color_well("Primary color (left button)");
+        let secondary = color_well("Secondary color (right button)");
+        let wells = gtk::Fixed::builder().margin_top(12).halign(gtk::Align::Center).build();
+        wells.put(&secondary, 16.0, 16.0);
+        wells.put(&primary, 0.0, 0.0);
+        tool_box.append(&wells);
+        tool_box.append(&icon_button("object-flip-horizontal-symbolic", "win.swap-colors", "Swap Colors"));
+        let tool_bar = gtk::ScrolledWindow::builder()
+            .child(&tool_box)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::External)
+            .build();
 
         // Canvas.
-        let canvas = gtk::DrawingArea::builder().hexpand(true).vexpand(true).build();
-        let scroller = gtk::ScrolledWindow::builder().child(&canvas).hexpand(true).vexpand(true).build();
+        let canvas = gtk::DrawingArea::builder()
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .margin_start(24)
+            .margin_end(24)
+            .margin_top(24)
+            .margin_bottom(24)
+            .css_classes(["picture"])
+            .focusable(true)
+            .build();
+        canvas.set_cursor_from_name(Some("crosshair"));
+        let stage = adw::Bin::builder().child(&canvas).build();
+        let scroller = gtk::ScrolledWindow::builder()
+            .child(&stage)
+            .hexpand(true)
+            .vexpand(true)
+            .css_classes(["canvas-area"])
+            .build();
+        // A press on the canvas focuses it; that must not scroll.
+        if let Some(viewport) = scroller.child().and_downcast::<gtk::Viewport>() {
+            viewport.set_scroll_to_focus(false);
+        }
 
         // Layers.
-        let layers = gtk::ListBox::builder().css_classes(["boxed-list"]).build();
+        let layers = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
         let opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
         opacity.set_digits(0);
         opacity.set_draw_value(true);
+        opacity.set_value_pos(gtk::PositionType::Right);
+        opacity.set_hexpand(true);
         opacity.set_tooltip_text(Some("Layer opacity"));
         let blend = gtk::DropDown::from_strings(&BlendMode::ALL.map(blend_name));
         blend.set_tooltip_text(Some("Layer blend mode"));
-        let layer_buttons = gtk::Box::builder().spacing(2).css_classes(["linked"]).build();
+        blend.set_hexpand(true);
+        let layer_buttons = gtk::Box::builder().spacing(2).halign(gtk::Align::Center).build();
         for (icon, action, tip) in [
             ("list-add-symbolic", "win.layer-add", "Add New Layer"),
             ("list-remove-symbolic", "win.layer-delete", "Delete Layer"),
@@ -190,33 +334,64 @@ impl PaintWindow {
             ("go-up-symbolic", "win.layer-up", "Move Layer Up"),
             ("go-down-symbolic", "win.layer-down", "Move Layer Down"),
         ] {
-            let button = gtk::Button::builder().icon_name(icon).action_name(action).tooltip_text(tip).build();
-            layer_buttons.append(&button);
+            layer_buttons.append(&icon_button(icon, action, tip));
         }
-        let layer_panel = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .margin_end(6)
-            .width_request(200)
+        let properties = gtk::Grid::builder()
+            .row_spacing(6)
+            .column_spacing(12)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(6)
+            .margin_bottom(6)
             .build();
-        layer_panel.append(&gtk::Label::builder().label("Layers").css_classes(["heading"]).xalign(0.0).build());
+        for (row, (label, widget)) in
+            [("Blend", blend.upcast_ref::<gtk::Widget>()), ("Opacity", opacity.upcast_ref())].into_iter().enumerate()
+        {
+            let label = gtk::Label::builder().label(label).xalign(0.0).css_classes(["dim-label"]).build();
+            properties.attach(&label, 0, row as i32, 1, 1);
+            properties.attach(widget, 1, row as i32, 1, 1);
+        }
+        let layer_panel =
+            gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).margin_bottom(6).build();
+        let heading = gtk::Label::builder().label("Layers").css_classes(["heading"]).xalign(0.0);
+        layer_panel.append(&heading.margin_start(14).margin_top(12).build());
         layer_panel.append(&gtk::ScrolledWindow::builder().child(&layers).vexpand(true).build());
-        layer_panel.append(&blend);
-        layer_panel.append(&opacity);
+        layer_panel.append(&properties);
         layer_panel.append(&layer_buttons);
 
-        let body = gtk::Box::builder().spacing(6).build();
-        body.append(&tool_box);
-        body.append(&scroller);
-        body.append(&layer_panel);
-        let status = gtk::Label::builder().xalign(0.0).margin_start(6).margin_top(2).margin_bottom(2).build();
+        let split = adw::OverlaySplitView::builder()
+            .content(&scroller)
+            .sidebar(&layer_panel)
+            .sidebar_position(gtk::PackType::End)
+            .min_sidebar_width(240.0)
+            .max_sidebar_width(280.0)
+            .hexpand(true)
+            .build();
+        split.bind_property("show-sidebar", &layers_toggle, "active").bidirectional().sync_create().build();
+        let body = gtk::Box::builder().build();
+        body.append(&tool_bar);
+        body.append(&split);
+
+        let position = gtk::Label::builder().xalign(0.0).hexpand(true).css_classes(["dim-label", "numeric"]).build();
+        let status = gtk::Label::builder().css_classes(["numeric"]).margin_end(6).build();
+        let status_bar = gtk::Box::builder().spacing(2).margin_start(14).margin_end(6).build();
+        status_bar.append(&position);
+        status_bar.append(&status);
+        for (icon, action, tip) in [
+            ("zoom-out-symbolic", "win.zoom-out", "Zoom Out"),
+            ("zoom-original-symbolic", "win.zoom-reset", "Actual Size"),
+            ("zoom-in-symbolic", "win.zoom-in", "Zoom In"),
+        ] {
+            status_bar.append(&icon_button(icon, action, tip));
+        }
+
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&body));
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
-        view.add_top_bar(&options);
+        view.add_top_bar(&options_bar);
         view.set_content(Some(&toasts));
-        view.add_bottom_bar(&status);
+        view.add_bottom_bar(&status_bar);
         let window = adw::ApplicationWindow::builder()
             .default_width(1200)
             .default_height(800)
@@ -224,6 +399,13 @@ impl PaintWindow {
             .height_request(300)
             .content(&view)
             .build();
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            700.0,
+            adw::LengthUnit::Sp,
+        ));
+        narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+        window.add_breakpoint(narrow);
 
         let editor = Editor::new(Document::new(NEW_SIZE.0, NEW_SIZE.1));
         let this = PaintWindow(Rc::new(Inner {
@@ -236,11 +418,23 @@ impl PaintWindow {
             secondary,
             width,
             shape_style,
+            tool_name,
+            tool_image,
+            combine,
+            combine_option,
+            width_option,
+            shape_option,
+            tolerance_option,
             tolerance,
             layers,
             opacity,
             blend,
+            thumbnails: RefCell::default(),
+            split,
+            layers_toggle,
+            position,
             status,
+            stage,
             state: RefCell::new(State { editor, view: View::default(), path: None }),
             updating: Cell::new(false),
         }));
@@ -303,6 +497,42 @@ impl PaintWindow {
                 );
             });
         }
+        self.add_action("copy", with.clone(), |this| {
+            this.copy();
+        });
+        self.add_action("cut", with.clone(), |this| {
+            if this.copy() {
+                this.editor_mut().doc.erase_selection();
+                this.refresh();
+            }
+        });
+        self.add_action("paste", with.clone(), |this| {
+            this.read_clipboard(|this, piece| this.paste(piece, PasteInto::Layer));
+        });
+        self.add_action("paste-new-layer", with.clone(), |this| {
+            this.read_clipboard(|this, piece| this.paste(piece, PasteInto::NewLayer));
+        });
+        self.add_action("paste-new-image", with.clone(), |this| {
+            this.read_clipboard(|this, piece| {
+                this.confirm_discard(move |this| this.replace(Document::from_image(piece.image().clone()), None));
+            });
+        });
+        self.add_action("fill-selection", with.clone(), |this| {
+            {
+                let mut e = this.editor_mut();
+                let color = e.primary;
+                e.doc.fill_selection(color);
+            }
+            this.refresh();
+        });
+        let keys = gtk::ShortcutController::new();
+        for (key, action) in EDITING_SHORTCUTS {
+            keys.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string(key),
+                Some(gtk::NamedAction::new(action)),
+            ));
+        }
+        self.window.add_controller(keys);
         self.add_action("swap-colors", with.clone(), |this| {
             this.editor_mut().swap_colors();
             this.show_settings();
@@ -318,7 +548,10 @@ impl PaintWindow {
             let (tool, with) = (*tool, with.clone());
             button.connect_toggled(move |b| {
                 if b.is_active() {
-                    with(&|this| this.editor_mut().tool = tool);
+                    with(&|this| {
+                        this.editor_mut().tool = tool;
+                        this.show_tool(tool);
+                    });
                 }
             });
         }
@@ -332,6 +565,9 @@ impl PaintWindow {
         self.tolerance.connect_value_changed(move |_| read(&|this| this.read_settings()));
         let read = with.clone();
         self.shape_style.connect_selected_notify(move |_| read(&|this| this.read_settings()));
+
+        let read = with.clone();
+        self.combine.connect_selected_notify(move |_| read(&|this| this.read_settings()));
 
         let select = with.clone();
         self.layers.connect_row_selected(move |_, row| {
@@ -354,18 +590,37 @@ impl PaintWindow {
 
         let draw = with.clone();
         self.canvas.set_draw_func(move |_, cr, w, h| draw(&|this| this.draw(cr, w, h)));
+        // On the stage, so that a stroke can start beside the picture.
         let drag = gtk::GestureDrag::builder().button(0).build();
         let press = with.clone();
-        drag.connect_drag_begin(move |g, x, y| press(&|this| this.canvas_press(x, y, g.current_button())));
+        drag.connect_drag_begin(move |g, x, y| {
+            press(&|this| {
+                let (x, y) = this.stage_to_canvas(x, y);
+                this.canvas_press_with(x, y, g.current_button(), g.current_event_state());
+            });
+        });
         let motion = with.clone();
         drag.connect_drag_update(move |g, dx, dy| {
-            if let Some(start) = g.start_point() {
-                motion(&|this| this.canvas_drag(start, (dx, dy)));
+            if let Some((x, y)) = g.start_point() {
+                motion(&|this| this.canvas_drag(this.stage_to_canvas(x, y), (dx, dy)));
             }
         });
         let release = with.clone();
         drag.connect_drag_end(move |_, _, _| release(&|this| this.canvas_release()));
-        self.canvas.add_controller(drag);
+        self.stage.add_controller(drag);
+        let pointer = gtk::EventControllerMotion::new();
+        let motion = with.clone();
+        pointer.connect_motion(move |_, x, y| motion(&|this| this.canvas_motion(x, y)));
+        let leave = with.clone();
+        pointer.connect_leave(move |_| leave(&|this| this.position.set_label("")));
+        self.canvas.add_controller(pointer);
+        let keys = gtk::EventControllerKey::new();
+        let w = self.weak();
+        keys.connect_key_pressed(move |_, key, _, held| {
+            let moved = w.upgrade().is_some_and(|inner| PaintWindow(inner).canvas_key(key, held));
+            if moved { glib::Propagation::Stop } else { glib::Propagation::Proceed }
+        });
+        self.canvas.add_controller(keys);
 
         let close = with;
         self.window.connect_close_request(move |_| {
@@ -433,6 +688,7 @@ impl PaintWindow {
             for (t, button) in &self.tools {
                 button.set_active(*t == tool);
             }
+            self.show_tool(tool);
             self.primary.set_rgba(&to_gdk(primary));
             self.secondary.set_rgba(&to_gdk(secondary));
             self.width.set_value(f64::from(width));
@@ -440,6 +696,16 @@ impl PaintWindow {
             self.shape_style.set_selected(style as u32);
             self.tolerance.set_value(f64::from(tolerance));
         });
+    }
+
+    /// Shows the name of `tool` and only the options it uses.
+    fn show_tool(&self, tool: Tool) {
+        self.tool_image.set_icon_name(Some(tool_icon(tool)));
+        self.tool_name.set_label(tool.name());
+        self.combine_option.set_visible(tool.selects());
+        self.width_option.set_visible(tool.uses_width());
+        self.shape_option.set_visible(tool.uses_shape_style());
+        self.tolerance_option.set_visible(tool.uses_tolerance());
     }
 
     /// Copies the tool settings from the widgets to the editor.
@@ -452,6 +718,7 @@ impl PaintWindow {
         e.secondary = from_gdk(&self.secondary.rgba());
         e.width = self.width.value_as_int() as u32;
         e.shape_style = SHAPE_STYLES[self.shape_style.selected() as usize % SHAPE_STYLES.len()].0;
+        e.combine = CombineMode::ALL[self.combine.selected() as usize % CombineMode::ALL.len()];
         e.tolerance = self.tolerance.value_as_int() as u8;
     }
 
@@ -469,36 +736,81 @@ impl PaintWindow {
         };
         self.updating(|| {
             self.layers.remove_all();
+            let mut thumbnails = Vec::new();
             let count = rows.len();
             for (row_index, (name, visible)) in rows.into_iter().enumerate() {
-                let check = gtk::CheckButton::builder().active(visible).tooltip_text("Visible").build();
+                let eye = gtk::ToggleButton::builder()
+                    .active(visible)
+                    .icon_name(eye_icon(visible))
+                    .tooltip_text("Visible")
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat", "circular", "layer-eye"])
+                    .build();
                 let w = self.weak();
                 let index = count - 1 - row_index;
-                check.connect_toggled(move |c| {
+                eye.connect_toggled(move |eye| {
+                    eye.set_icon_name(eye_icon(eye.is_active()));
                     if let Some(inner) = w.upgrade() {
-                        PaintWindow(inner).set_layer_visible(index, c.is_active());
+                        PaintWindow(inner).set_layer_visible(index, eye.is_active());
                     }
                 });
-                let label = gtk::Label::builder().label(name).xalign(0.0).hexpand(true).build();
-                let row_box = gtk::Box::builder().spacing(6).margin_start(6).margin_end(6).build();
-                row_box.append(&check);
+                let thumbnail = gtk::Picture::builder()
+                    .can_shrink(false)
+                    .halign(gtk::Align::Center)
+                    .valign(gtk::Align::Center)
+                    .css_classes(["layer-thumbnail"])
+                    .overflow(gtk::Overflow::Hidden)
+                    .build();
+                let frame = adw::Bin::builder()
+                    .child(&thumbnail)
+                    .width_request(THUMBNAIL.0 as i32)
+                    .height_request(THUMBNAIL.1 as i32)
+                    .build();
+                thumbnails.push(thumbnail);
+                let label = gtk::Label::builder()
+                    .label(name)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .build();
+                let row_box = gtk::Box::builder().spacing(12).margin_top(6).margin_bottom(6).build();
+                row_box.append(&frame);
                 row_box.append(&label);
+                row_box.append(&eye);
                 let row = gtk::ListBoxRow::builder().child(&row_box).build();
                 self.layers.append(&row);
             }
+            self.thumbnails.replace(thumbnails);
             self.layers.select_row(self.layers.row_at_index(active as i32).as_ref());
         });
     }
 
+    fn refresh_thumbnails(&self) {
+        let e = self.editor();
+        for (picture, layer) in self.thumbnails.borrow().iter().zip(e.doc.layers().iter().rev()) {
+            let small = layer.image.thumbnail(THUMBNAIL.0, THUMBNAIL.1);
+            picture.set_paintable(Some(&file::to_texture(&small)));
+        }
+    }
+
     fn refresh_view(&self) {
+        self.refresh_thumbnails();
         let (size, title, status, opacity, blend, can) = {
             let s = self.state.borrow();
             let doc = &s.editor.doc;
             let size = (doc.width(), doc.height());
             let layers = doc.layers().len();
+            let selected = doc.selection().is_some();
             let can = [
                 ("undo", doc.can_undo()),
                 ("redo", doc.can_redo()),
+                ("copy", selected),
+                ("cut", selected),
+                ("deselect", selected),
+                ("invert-selection", selected),
+                ("erase-selection", selected),
+                ("fill-selection", selected),
+                ("crop-to-selection", selected),
                 ("layer-delete", layers > 1),
                 ("layer-merge-down", doc.active() > 0),
                 ("layer-down", doc.active() > 0),
@@ -578,13 +890,36 @@ impl PaintWindow {
         s.view.to_image((self.canvas.width(), self.canvas.height()), size, (x, y))
     }
 
+    /// Stage point (x, y) as a canvas point.
+    pub fn stage_to_canvas(&self, x: f64, y: f64) -> (f64, f64) {
+        let p = self.stage.compute_point(&self.canvas, &gtk::graphene::Point::new(x as f32, y as f32));
+        p.map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())))
+    }
+
+    /// The pointer moved to canvas point (x, y).
+    pub fn canvas_motion(&self, x: f64, y: f64) {
+        let (x, y) = self.to_image(x, y);
+        let inside = self.editor().doc.active_image().get(x, y).is_some();
+        self.position.set_label(&if inside { format!("{x}, {y}") } else { String::new() });
+    }
+
     /// A press of mouse `button` (`gdk::BUTTON_PRIMARY`, …) on the canvas at
     /// widget point (x, y).
     pub fn canvas_press(&self, x: f64, y: f64, button: u32) {
+        self.canvas_press_with(x, y, button, gdk::ModifierType::empty());
+    }
+
+    /// The same, with `held` modifier keys.
+    pub fn canvas_press_with(&self, x: f64, y: f64, button: u32, held: gdk::ModifierType) {
+        let keys = Keys {
+            ctrl: held.contains(gdk::ModifierType::CONTROL_MASK),
+            alt: held.contains(gdk::ModifierType::ALT_MASK),
+        };
+        self.canvas.grab_focus();
         let p = self.to_image(x, y);
         let picked = {
             let mut e = self.editor_mut();
-            e.press(p, button == gdk::BUTTON_SECONDARY);
+            e.press_with(p, button == gdk::BUTTON_SECONDARY, keys);
             e.tool == Tool::Picker
         };
         if picked {
@@ -605,6 +940,97 @@ impl PaintWindow {
         self.refresh_view();
     }
 
+    /// A key pressed on the canvas. The arrows move what is selected with the
+    /// move tools: one pixel, or ten with Ctrl. Returns whether it was used.
+    pub fn canvas_key(&self, key: gdk::Key, held: gdk::ModifierType) -> bool {
+        let (dx, dy) = match key {
+            gdk::Key::Left => (-1, 0),
+            gdk::Key::Right => (1, 0),
+            gdk::Key::Up => (0, -1),
+            gdk::Key::Down => (0, 1),
+            _ => return false,
+        };
+        let step = if held.contains(gdk::ModifierType::CONTROL_MASK) { 10 } else { 1 };
+        let moved = self.editor_mut().nudge(dx * step, dy * step);
+        if moved {
+            self.refresh();
+        }
+        moved
+    }
+
+    // Clipboard -----------------------------------------------------------------
+
+    /// Copies the selected pixels; returns whether that worked.
+    fn copy(&self) -> bool {
+        let Some(piece) = self.editor().doc.copy_selection() else { return false };
+        let result = clipboard::copy(&self.window.clipboard(), &piece);
+        if let Err(e) = &result {
+            self.toast(&format!("Could not copy: {e}"));
+        }
+        result.is_ok()
+    }
+
+    /// Calls `then` with the picture on the clipboard, if there is one.
+    fn read_clipboard(&self, then: impl FnOnce(&PaintWindow, Piece) + 'static) {
+        let w = self.weak();
+        clipboard::read(&self.window.clipboard(), move |piece| {
+            let Some(this) = w.upgrade().map(PaintWindow) else { return };
+            match piece {
+                Some(piece) => then(&this, piece),
+                None => this.toast("The clipboard holds no picture"),
+            }
+        });
+    }
+
+    /// Pastes `piece`. If it is larger than the picture, asks what to do.
+    fn paste(&self, piece: Piece, into: PasteInto) {
+        let (width, height) = (piece.image().width(), piece.image().height());
+        let fits = {
+            let e = self.editor();
+            width <= e.doc.width() && height <= e.doc.height()
+        };
+        if fits {
+            self.paste_now(piece, into);
+            return;
+        }
+        let dialog = adw::AlertDialog::new(
+            Some("Expand Canvas?"),
+            Some(
+                "The pasted picture is larger than the canvas. If you keep the canvas size, you can move it to choose the part that shows.",
+            ),
+        );
+        dialog.add_responses(&[("cancel", "_Cancel"), ("keep", "_Keep Size"), ("expand", "_Expand")]);
+        dialog.set_response_appearance("expand", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("expand"));
+        dialog.set_close_response("cancel");
+        let w = self.weak();
+        dialog.connect_response(None, move |_, response| {
+            let Some(this) = w.upgrade().map(PaintWindow) else { return };
+            if response == "expand" {
+                let mut e = this.editor_mut();
+                let background = e.secondary;
+                e.doc.expand_canvas(width, height, background);
+            }
+            if response != "cancel" {
+                this.paste_now(piece.clone(), into);
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    fn paste_now(&self, piece: Piece, into: PasteInto) {
+        {
+            let mut e = self.editor_mut();
+            if into == PasteInto::NewLayer {
+                e.doc.add_layer();
+            }
+            e.doc.paste(piece);
+            e.tool = Tool::MovePixels;
+        }
+        self.show_settings();
+        self.refresh();
+    }
+
     /// Paints the canvas, `width` × `height` widget pixels, onto `cr`.
     pub fn draw(&self, cr: &cairo::Context, width: i32, height: i32) {
         let s = self.state.borrow();
@@ -613,6 +1039,9 @@ impl PaintWindow {
         let (ox, oy) = s.view.origin((width, height), size);
         let (cw, ch) = s.view.content_size(size);
         let _ = paint_picture(cr, &picture, (ox, oy), (cw, ch), s.view.zoom);
+        if let Some(selection) = s.editor.doc.selection() {
+            let _ = paint_outline(cr, selection, (ox, oy), (cw, ch), s.view.zoom);
+        }
     }
 
     // Files ---------------------------------------------------------------------
@@ -764,7 +1193,12 @@ fn main_menu() -> gio::Menu {
     let section = |items: &[(&str, &str)]| {
         let s = gio::Menu::new();
         for (label, action) in items {
-            s.append(Some(label), Some(action));
+            let item = gio::MenuItem::new(Some(label), Some(action));
+            // GTK shows the application's shortcuts by itself, but not these.
+            if let Some((key, _)) = EDITING_SHORTCUTS.iter().find(|(_, a)| a == action) {
+                item.set_attribute_value("accel", Some(&key.to_variant()));
+            }
+            s.append_item(&item);
         }
         s
     };
@@ -773,8 +1207,24 @@ fn main_menu() -> gio::Menu {
         &section(&[("_New", "win.new"), ("_Open…", "win.open"), ("_Save", "win.save"), ("Save _As…", "win.save-as")]),
     );
     menu.append_submenu(
+        Some("_Edit"),
+        &section(&[
+            ("Cu_t", "win.cut"),
+            ("_Copy", "win.copy"),
+            ("_Paste", "win.paste"),
+            ("Paste into New _Layer", "win.paste-new-layer"),
+            ("Paste into _New Picture", "win.paste-new-image"),
+            ("Select _All", "win.select-all"),
+            ("_Deselect", "win.deselect"),
+            ("_Invert Selection", "win.invert-selection"),
+            ("_Erase Selection", "win.erase-selection"),
+            ("_Fill Selection", "win.fill-selection"),
+        ]),
+    );
+    menu.append_submenu(
         Some("_Image"),
         &section(&[
+            ("Cro_p to Selection", "win.crop-to-selection"),
             ("Flip _Horizontal", "win.flip-horizontal"),
             ("Flip _Vertical", "win.flip-vertical"),
             ("Rotate 90° _Clockwise", "win.rotate-clockwise"),
@@ -807,6 +1257,48 @@ fn main_menu() -> gio::Menu {
     );
     menu.append_section(None, &section(&[("Actual _Size", "win.zoom-reset")]));
     menu
+}
+
+/// Draws the edge of the selection in black and white stripes, which show on
+/// any picture.
+fn paint_outline(
+    cr: &cairo::Context,
+    selection: &Selection,
+    origin: (f64, f64),
+    content: (i32, i32),
+    zoom: f64,
+) -> Result<(), cairo::Error> {
+    cr.save()?;
+    cr.translate(origin.0, origin.1);
+    // Through the middle of screen pixels, and never outside the picture.
+    let on_screen = |at: i32, size: i32| (f64::from(at) * zoom).floor().min(f64::from(size - 1)) + 0.5;
+    for (a, b) in selection.outline() {
+        cr.move_to(on_screen(a.0, content.0), on_screen(a.1, content.1));
+        cr.line_to(on_screen(b.0, content.0), on_screen(b.1, content.1));
+    }
+    cr.set_antialias(cairo::Antialias::None);
+    cr.set_line_width(1.0);
+    // Stripes fixed to the screen: dashes would start anew on every line, and
+    // a curve is made of very short ones.
+    let stripes = cairo::ImageSurface::create(cairo::Format::Rgb24, 8, 8)?;
+    {
+        let c = cairo::Context::new(&stripes)?;
+        c.set_antialias(cairo::Antialias::None);
+        c.set_source_rgb(1.0, 1.0, 1.0);
+        for y in 0..8 {
+            // Four white pixels in each row, one further left every time.
+            for x in (0..8).filter(|x| (x + y) % 8 < 4) {
+                c.rectangle(f64::from(x), f64::from(y), 1.0, 1.0);
+            }
+        }
+        c.fill()?;
+    }
+    let pattern = cairo::SurfacePattern::create(&stripes);
+    pattern.set_extend(cairo::Extend::Repeat);
+    pattern.set_filter(cairo::Filter::Nearest);
+    cr.set_source(&pattern)?;
+    cr.stroke()?;
+    cr.restore()
 }
 
 /// Draws the picture over a checkerboard (which shows transparency).

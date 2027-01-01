@@ -3,6 +3,9 @@
 use crate::blend::BlendMode;
 use crate::color::Rgba;
 use crate::image::Image;
+use crate::piece::Piece;
+use crate::raster::Point;
+use crate::selection::Selection;
 
 /// How many steps can be undone.
 pub const HISTORY_LIMIT: usize = 30;
@@ -22,11 +25,22 @@ impl Layer {
     }
 }
 
+/// Pixels lifted off the active layer, which can still be moved. The layer's
+/// image always shows them in place.
+#[derive(Clone, Debug)]
+struct Lifted {
+    /// The layer without them.
+    below: Image,
+    piece: Piece,
+}
+
 /// The document's state as an undo step saw it.
 #[derive(Clone, Debug)]
 struct Snapshot {
     layers: Vec<Layer>,
     active: usize,
+    selection: Option<Selection>,
+    lifted: Option<Lifted>,
     revision: u64,
 }
 
@@ -35,6 +49,10 @@ struct Snapshot {
 pub struct Document {
     layers: Vec<Layer>,
     active: usize,
+    /// Never an empty one.
+    selection: Option<Selection>,
+    /// Any change but moving them puts them down for good.
+    lifted: Option<Lifted>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     /// Identifies the current state; every change gets a new one.
@@ -59,6 +77,8 @@ impl Document {
         Document {
             layers: vec![Layer::new("Background".into(), image)],
             active: 0,
+            selection: None,
+            lifted: None,
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 0,
@@ -89,6 +109,9 @@ impl Document {
     pub fn set_active(&mut self, index: usize) {
         if index < self.layers.len() {
             self.cancel_preview();
+            if index != self.active {
+                self.lifted = None;
+            }
             self.active = index;
         }
     }
@@ -100,6 +123,11 @@ impl Document {
     /// For the tools: call [`Document::checkpoint`] before changing it.
     pub(crate) fn active_image_mut(&mut self) -> &mut Image {
         &mut self.layers[self.active].image
+    }
+
+    /// The active layer's image, and the selection to stay inside.
+    pub(crate) fn paintable(&mut self) -> (&mut Image, Option<&Selection>) {
+        (&mut self.layers[self.active].image, self.selection.as_ref())
     }
 
     /// What the picture looks like: the visible layers on top of each other.
@@ -121,18 +149,27 @@ impl Document {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.lifted = None;
         self.adjusting_opacity = None;
         self.last_revision += 1;
         self.revision = self.last_revision;
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { layers: self.layers.clone(), active: self.active, revision: self.revision }
+        Snapshot {
+            layers: self.layers.clone(),
+            active: self.active,
+            selection: self.selection.clone(),
+            lifted: self.lifted.clone(),
+            revision: self.revision,
+        }
     }
 
     fn restore(&mut self, s: Snapshot) {
         self.layers = s.layers;
         self.active = s.active;
+        self.selection = s.selection;
+        self.lifted = s.lifted;
         self.revision = s.revision;
         self.adjusting_opacity = None;
     }
@@ -267,20 +304,186 @@ impl Document {
         }
     }
 
+    // Selection ---------------------------------------------------------------
+
+    /// What is selected; without a selection, tools reach the whole picture.
+    pub fn selection(&self) -> Option<&Selection> {
+        self.selection.as_ref()
+    }
+
+    /// Changes the selection as an undo step. The picture stays the same, so
+    /// this is no unsaved change.
+    pub fn select(&mut self, selection: Option<Selection>) {
+        if selection != self.selection {
+            let revision = self.revision;
+            self.checkpoint();
+            self.revision = revision;
+            self.selection = selection;
+        }
+    }
+
+    /// For a selection still being drawn: no undo step.
+    pub(crate) fn show_selection(&mut self, selection: Option<Selection>) {
+        self.selection = selection;
+    }
+
+    pub fn select_all(&mut self) {
+        self.select(Some(Selection::full(self.width(), self.height())));
+    }
+
+    pub fn deselect(&mut self) {
+        self.select(None);
+    }
+
+    pub fn invert_selection(&mut self) {
+        if let Some(s) = &self.selection {
+            self.select(s.inverted());
+        }
+    }
+
+    /// Makes the selected pixels of the active layer transparent, and
+    /// deselects them.
+    pub fn erase_selection(&mut self) {
+        if self.selection.is_some() {
+            self.adjust(|_| Rgba::TRANSPARENT);
+            self.selection = None;
+        }
+    }
+
+    pub fn fill_selection(&mut self, color: Rgba) {
+        if self.selection.is_some() {
+            self.adjust(|_| color);
+        }
+    }
+
+    /// Cuts the picture down to the box around the selection. What is in the
+    /// box but not selected becomes transparent.
+    pub fn crop_to_selection(&mut self) {
+        let Some((s, (x, y, width, height))) = self.selection.clone().and_then(|s| s.bounds().map(|b| (s, b))) else {
+            return;
+        };
+        self.checkpoint();
+        for layer in &mut self.layers {
+            layer.image.clear(&s, false);
+            layer.image = layer.image.crop(x, y, width, height);
+        }
+        self.selection = None;
+    }
+
+    /// The pixels of the active layer that an adjustment would change.
+    pub fn selected_colors(&self) -> Vec<Rgba> {
+        let pixels = self.active_image().pixels();
+        match &self.selection {
+            Some(s) => pixels.iter().zip(s.mask()).filter(|(_, selected)| **selected).map(|(p, _)| *p).collect(),
+            None => pixels.to_vec(),
+        }
+    }
+
+    fn map_selected(&mut self, f: impl Fn(Rgba) -> Rgba) {
+        let image = &mut self.layers[self.active].image;
+        match &self.selection {
+            Some(s) => {
+                for (pixel, _) in image.pixels_mut().iter_mut().zip(s.mask()).filter(|(_, selected)| **selected) {
+                    *pixel = f(*pixel);
+                }
+            }
+            None => image.map(f),
+        }
+    }
+
+    // Copying and moving ------------------------------------------------------
+
+    /// The selected pixels of the active layer.
+    pub fn copy_selection(&self) -> Option<Piece> {
+        Piece::cut_out(self.active_image(), self.selection.as_ref()?)
+    }
+
+    /// Puts `piece` on the active layer, selected and ready to be moved.
+    pub fn paste(&mut self, mut piece: Piece) {
+        self.checkpoint();
+        piece.bring_inside(self.width(), self.height());
+        self.lifted = Some(Lifted { below: self.active_image().clone(), piece });
+        self.show_lifted();
+    }
+
+    /// Takes the selected pixels (or else all) off the active layer to move
+    /// them, as an undo step. Pixels lifted before, and not put down, are
+    /// taken up again.
+    pub fn lift(&mut self, leave_copy: bool) {
+        if let Some(lifted) = self.lifted.clone() {
+            self.checkpoint();
+            self.lifted = Some(lifted);
+            return;
+        }
+        if self.selection.is_none() {
+            self.select_all();
+        }
+        self.checkpoint();
+        let mut below = self.active_image().clone();
+        if let Some(s) = &self.selection {
+            let piece = Piece::cut_out(&below, s);
+            if !leave_copy {
+                below.clear(s, true);
+            }
+            self.lifted = piece.map(|piece| Lifted { below, piece });
+        }
+    }
+
+    /// Where the lifted pixels are: the left top corner of the box around them.
+    pub fn lifted_at(&self) -> Option<Point> {
+        self.lifted.as_ref().map(|l| l.piece.at)
+    }
+
+    /// Moves the lifted pixels there; not an undo step of its own.
+    pub fn move_lifted(&mut self, at: Point) {
+        if let Some(lifted) = &mut self.lifted {
+            lifted.piece.at = at;
+            self.show_lifted();
+        }
+    }
+
+    fn show_lifted(&mut self) {
+        let (width, height) = (self.width(), self.height());
+        if let Some(lifted) = &self.lifted {
+            let mut image = lifted.below.clone();
+            lifted.piece.draw(&mut image);
+            self.selection = lifted.piece.selection(width, height);
+            self.layers[self.active].image = image;
+        }
+    }
+
+    /// Makes the picture at least `width` × `height`, adding room at the right
+    /// and the bottom: `background` in the lowest layer, transparent in others.
+    pub fn expand_canvas(&mut self, width: u32, height: u32, background: Rgba) {
+        let (width, height) = (width.max(self.width()), height.max(self.height()));
+        if (width, height) == (self.width(), self.height()) {
+            return;
+        }
+        self.checkpoint();
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let mut image = Image::new(width, height, if i == 0 { background } else { Rgba::TRANSPARENT });
+            Piece::from_image(layer.image.clone()).draw(&mut image);
+            layer.image = image;
+        }
+        self.selection = None;
+    }
+
     // Image and adjustments ----------------------------------------------------
 
-    /// Applies `f` to every layer as one undo step (flips and rotations).
+    /// Applies `f` to every layer as one undo step (flips and rotations). The
+    /// selection goes, as in Paint.NET.
     pub fn transform(&mut self, f: fn(&mut Image)) {
         self.checkpoint();
         for layer in &mut self.layers {
             f(&mut layer.image);
         }
+        self.selection = None;
     }
 
-    /// Applies `f` to every pixel of the active layer as one undo step.
+    /// Applies `f` to every selected pixel of the active layer as one undo step.
     pub fn adjust(&mut self, f: impl Fn(Rgba) -> Rgba) {
         self.checkpoint();
-        self.active_image_mut().map(f);
+        self.map_selected(f);
     }
 
     /// Shows what [`Document::adjust`] would do, without an undo step. Any
@@ -288,7 +491,7 @@ impl Document {
     pub fn preview(&mut self, f: impl Fn(Rgba) -> Rgba) {
         self.cancel_preview();
         self.previewed = Some(self.active_image().clone());
-        self.active_image_mut().map(f);
+        self.map_selected(f);
     }
 
     pub fn cancel_preview(&mut self) {
@@ -307,6 +510,7 @@ fn blend_onto(below: &mut Image, layer: &Layer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::piece::Piece;
 
     const RED: Rgba = Rgba::new(255, 0, 0, 255);
 
@@ -646,5 +850,251 @@ mod tests {
         assert_eq!(first_pixel(&doc), gray(50));
         doc.undo();
         assert_eq!(first_pixel(&doc), gray(100));
+    }
+
+    fn select(doc: &mut Document, points: &[(i32, i32)]) {
+        let s = crate::Selection::from_points(doc.width(), doc.height(), points.iter().copied());
+        doc.select(Some(s));
+    }
+
+    fn is_red(doc: &Document) -> Vec<bool> {
+        doc.active_image().pixels().iter().map(|p| *p == RED).collect()
+    }
+
+    #[test]
+    fn selecting_can_be_undone_but_is_no_unsaved_change() {
+        let mut doc = Document::new(3, 1);
+        select(&mut doc, &[(1, 0)]);
+        assert!(doc.selection().is_some() && !doc.is_dirty());
+        select(&mut doc, &[(1, 0)]);
+        assert_eq!(doc.undo_steps(), 1, "the same selection is no step");
+        doc.undo();
+        assert!(doc.selection().is_none());
+        doc.redo();
+        assert!(doc.selection().unwrap().contains((1, 0)));
+        doc.deselect();
+        assert!(doc.selection().is_none());
+        doc.deselect();
+        assert_eq!(doc.undo_steps(), 2);
+    }
+
+    #[test]
+    fn select_all_and_invert() {
+        let mut doc = Document::new(2, 1);
+        doc.invert_selection();
+        assert!(doc.selection().is_none() && !doc.can_undo());
+        doc.select_all();
+        assert_eq!(doc.selection(), Some(&crate::Selection::full(2, 1)));
+        select(&mut doc, &[(0, 0)]);
+        doc.invert_selection();
+        assert!(!doc.selection().unwrap().contains((0, 0)) && doc.selection().unwrap().contains((1, 0)));
+    }
+
+    #[test]
+    fn adjustments_stay_inside_the_selection() {
+        let mut doc = Document::new(3, 1);
+        select(&mut doc, &[(1, 0)]);
+        doc.preview(|_| RED);
+        assert_eq!(is_red(&doc), [false, true, false]);
+        doc.adjust(|_| RED);
+        assert_eq!(is_red(&doc), [false, true, false]);
+        assert_eq!(doc.selected_colors(), [RED]);
+        doc.deselect();
+        assert_eq!(doc.selected_colors(), [Rgba::WHITE, RED, Rgba::WHITE]);
+    }
+
+    #[test]
+    fn erasing_deselects_and_filling_does_not() {
+        let mut doc = Document::new(3, 1);
+        doc.erase_selection();
+        doc.fill_selection(RED);
+        assert!(!doc.can_undo(), "nothing is selected");
+        select(&mut doc, &[(1, 0)]);
+        doc.fill_selection(RED);
+        assert_eq!(is_red(&doc), [false, true, false]);
+        assert!(doc.selection().is_some() && doc.is_dirty());
+        doc.erase_selection();
+        assert_eq!(doc.active_image().get(1, 0), Some(Rgba::TRANSPARENT));
+        assert_eq!(doc.active_image().get(0, 0), Some(Rgba::WHITE));
+        assert!(doc.selection().is_none());
+        doc.undo();
+        assert_eq!(is_red(&doc), [false, true, false]);
+        assert!(doc.selection().is_some());
+    }
+
+    #[test]
+    fn crop_keeps_the_selected_pixels_of_every_layer() {
+        let mut doc = Document::new(4, 3);
+        doc.crop_to_selection();
+        assert!(!doc.can_undo());
+        doc.add_layer();
+        select(&mut doc, &[(1, 1), (2, 2)]);
+        doc.crop_to_selection();
+        assert_eq!((doc.width(), doc.height(), doc.layers().len()), (2, 2, 2));
+        assert_eq!(doc.layers()[0].image.pixels(), [Rgba::WHITE, Rgba::TRANSPARENT, Rgba::TRANSPARENT, Rgba::WHITE]);
+        assert!(doc.selection().is_none());
+        doc.undo();
+        assert_eq!((doc.width(), doc.height()), (4, 3));
+        assert!(doc.selection().is_some());
+    }
+
+    #[test]
+    fn turning_the_picture_deselects() {
+        let mut doc = Document::new(3, 1);
+        select(&mut doc, &[(1, 0)]);
+        doc.transform(Image::rotate_clockwise);
+        assert!(doc.selection().is_none());
+        doc.undo();
+        assert!(doc.selection().is_some());
+    }
+
+    /// A row of pixels with these red values.
+    fn row(values: &[u8]) -> Document {
+        let mut image = Image::new(values.len() as u32, 1, Rgba::WHITE);
+        for (x, v) in (0..).zip(values) {
+            image.set(x, 0, Rgba::new(*v, 0, 0, 255));
+        }
+        Document::from_image(image)
+    }
+
+    /// The red values of the active layer, 0 where it is transparent.
+    fn values(doc: &Document) -> Vec<u8> {
+        doc.active_image().pixels().iter().map(|p| if p.a == 0 { 0 } else { p.r }).collect()
+    }
+
+    fn selected_x(doc: &Document) -> Vec<i32> {
+        (0..doc.width() as i32).filter(|x| doc.selection().is_some_and(|s| s.contains((*x, 0)))).collect()
+    }
+
+    #[test]
+    fn copies_the_selected_pixels() {
+        let mut doc = row(&[1, 2, 3, 4, 5]);
+        assert!(doc.copy_selection().is_none());
+        select(&mut doc, &[(1, 0), (3, 0)]);
+        let piece = doc.copy_selection().unwrap();
+        assert_eq!((piece.image().width(), piece.image().height()), (3, 1));
+        assert_eq!(piece.image().get(0, 0), Some(Rgba::new(2, 0, 0, 255)));
+        assert_eq!(piece.image().get(1, 0), Some(Rgba::TRANSPARENT), "not selected");
+        assert_eq!(doc.undo_steps(), 1);
+    }
+
+    #[test]
+    fn pastes_where_it_was_copied_and_selects_it() {
+        let mut doc = row(&[1, 2, 3, 4, 5]);
+        select(&mut doc, &[(1, 0), (3, 0)]);
+        let piece = doc.copy_selection().unwrap();
+        doc.erase_selection();
+        assert_eq!(values(&doc), [1, 0, 3, 0, 5]);
+        doc.paste(piece);
+        assert_eq!(values(&doc), [1, 2, 3, 4, 5]);
+        assert_eq!(selected_x(&doc), [1, 3]);
+        doc.undo();
+        assert_eq!((values(&doc), selected_x(&doc)), (vec![1, 0, 3, 0, 5], vec![]));
+    }
+
+    #[test]
+    fn pastes_in_the_middle_when_it_would_stick_out() {
+        let mut from = row(&[1, 2, 3, 4, 5]);
+        select(&mut from, &[(3, 0), (4, 0)]);
+        let piece = from.copy_selection().unwrap();
+        let mut doc = row(&[9, 9, 9, 9]);
+        doc.paste(piece.clone());
+        assert_eq!(values(&doc), [9, 4, 5, 9]);
+        let mut tall = Document::new(5, 5);
+        tall.paste(Piece::from_image(Image::new(1, 7, RED)));
+        assert_eq!(tall.selection().unwrap().bounds(), Some((2, 0, 1, 5)));
+        assert_eq!(tall.lifted_at(), Some((2, -1)));
+        // One that just fits stays.
+        let mut doc = row(&[9, 9, 9, 9, 9]);
+        doc.paste(piece);
+        assert_eq!(values(&doc), [9, 9, 9, 4, 5]);
+    }
+
+    #[test]
+    fn a_pasted_transparent_pixel_replaces_too() {
+        let mut doc = row(&[1, 2]);
+        doc.paste(Piece::from_image(Image::new(1, 1, Rgba::TRANSPARENT)));
+        assert_eq!(values(&doc), [0, 2]);
+    }
+
+    #[test]
+    fn moving_keeps_what_is_passed_over_and_what_leaves_the_picture() {
+        let mut doc = row(&[1, 2, 3, 4]);
+        select(&mut doc, &[(0, 0), (1, 0)]);
+        doc.lift(false);
+        doc.move_lifted((1, 0));
+        assert_eq!((values(&doc), selected_x(&doc)), (vec![0, 1, 2, 4], vec![1, 2]));
+        doc.move_lifted((3, 0));
+        assert_eq!((values(&doc), selected_x(&doc)), (vec![0, 0, 3, 1], vec![3]));
+        doc.move_lifted((9, 0));
+        assert_eq!((values(&doc), selected_x(&doc)), (vec![0, 0, 3, 4], vec![]));
+        // A second move takes the same pixels along, as its own undo step.
+        doc.lift(false);
+        doc.move_lifted((2, 0));
+        assert_eq!((values(&doc), selected_x(&doc)), (vec![0, 0, 1, 2], vec![2, 3]));
+        doc.undo();
+        assert_eq!(values(&doc), [0, 0, 3, 4]);
+        doc.undo();
+        assert_eq!((values(&doc), selected_x(&doc)), (vec![1, 2, 3, 4], vec![0, 1]));
+        doc.redo();
+        doc.redo();
+        assert_eq!(values(&doc), [0, 0, 1, 2]);
+        assert_eq!(doc.lifted_at(), Some((2, 0)));
+    }
+
+    #[test]
+    fn lifting_can_leave_a_copy() {
+        let mut doc = row(&[1, 2, 3]);
+        select(&mut doc, &[(0, 0)]);
+        doc.lift(true);
+        doc.move_lifted((2, 0));
+        assert_eq!(values(&doc), [1, 2, 1]);
+    }
+
+    #[test]
+    fn lifting_without_a_selection_takes_everything() {
+        let mut doc = row(&[1, 2, 3]);
+        doc.lift(false);
+        doc.move_lifted((1, 0));
+        assert_eq!(values(&doc), [0, 1, 2]);
+    }
+
+    #[test]
+    fn any_other_change_puts_lifted_pixels_down() {
+        let changes: [fn(&mut Document); 4] =
+            [|d| d.adjust(|c| c), |d| d.deselect(), Document::add_layer, |d| d.set_active(0)];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut doc = row(&[1, 2, 3]);
+            doc.add_layer();
+            select(&mut doc, &[(0, 0)]);
+            doc.lift(false);
+            assert!(doc.lifted_at().is_some());
+            doc.set_active(1);
+            assert!(doc.lifted_at().is_some(), "the same layer");
+            change(&mut doc);
+            assert_eq!(doc.lifted_at(), None, "change {i}");
+        }
+        let mut doc = row(&[1]);
+        doc.move_lifted((1, 0));
+        assert_eq!(values(&doc), [1], "nothing is lifted");
+    }
+
+    #[test]
+    fn expanding_the_canvas_fills_only_the_background_layer() {
+        let mut doc = row(&[1, 2]);
+        doc.add_layer();
+        doc.expand_canvas(3, 2, RED);
+        assert_eq!((doc.width(), doc.height()), (3, 2));
+        let below = &doc.layers()[0].image;
+        assert_eq!(
+            (below.get(1, 0), below.get(2, 0), below.get(0, 1)),
+            (Some(Rgba::new(2, 0, 0, 255)), Some(RED), Some(RED))
+        );
+        assert!(doc.layers()[1].image.pixels().iter().all(|p| *p == Rgba::TRANSPARENT));
+        doc.expand_canvas(1, 5, RED);
+        assert_eq!((doc.width(), doc.height()), (3, 5), "it never shrinks");
+        assert_eq!(doc.undo_steps(), 3);
+        doc.expand_canvas(3, 5, RED);
+        assert_eq!(doc.undo_steps(), 3, "large enough already");
     }
 }

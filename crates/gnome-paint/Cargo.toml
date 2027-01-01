@@ -10,6 +10,9 @@ gnome-paint-core.workspace = true
 gtk.workspace = true
 adw.workspace = true
 
+[build-dependencies]
+glib-build-tools = "0.21"
+
 [dev-dependencies]
 tempfile.workspace = true
 

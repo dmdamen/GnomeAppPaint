@@ -5,6 +5,13 @@ with GTK 4 and libadwaita.
 
 ## Features
 
+- **Selections:** rectangle, ellipse, lasso and magic wand; replace, add,
+  subtract, intersect or invert (Ctrl adds, Alt subtracts). Painting, filling
+  and adjustments stay inside the selection. Invert, erase, fill, crop to it.
+- **Clipboard:** cut, copy and paste, also with other programs, into the
+  layer, a new layer or a new picture. Offers to expand the canvas.
+- **Moving:** selected pixels (Ctrl leaves a copy) or only the selection, by
+  dragging or with the arrow keys (Ctrl: ten pixels).
 - **Tools:** brush, pencil, eraser, line, rectangle, ellipse (outline, fill or
   both), paint bucket with tolerance, colour picker. Left button paints with the
   primary colour, right button with the secondary one.
@@ -23,6 +30,11 @@ with GTK 4 and libadwaita.
 |---|---|
 | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S | New, Open, Save, Save As |
 | Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) | Undo / Redo |
+| Ctrl+X / Ctrl+C / Ctrl+V | Cut / copy / paste |
+| Ctrl+Shift+V / Ctrl+Alt+V | Paste into a new layer / new picture |
+| Ctrl+A / Ctrl+D / Ctrl+I | Select all / deselect / invert selection |
+| Delete / Backspace | Erase / fill the selection |
+| Ctrl+Shift+X | Crop to selection |
 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Zoom in / out / 100% |
 | Ctrl+H / Ctrl+G | Rotate clockwise / counter-clockwise |
 | Ctrl+Shift+I / Ctrl+Shift+G | Invert colours / Black and white |
@@ -55,5 +67,6 @@ Work test-first: write the failing test, then the code.
 
 GPL-2.0-only. See [LICENSE](LICENSE).
 
-The blend modes and several adjustments are translated from Paint.NET 3.36,
+The blend modes, several adjustments and how selections combine and move are
+translated from Paint.NET 3.36,
 which is under the MIT License: see [LICENSES/Paint.NET.txt](LICENSES/Paint.NET.txt).
