@@ -35,6 +35,30 @@ impl Rgba {
     }
 
     /// The same colour with its alpha scaled by `opacity` (255 = unchanged).
+    /// How different the colors are, 0 to 255, whatever their transparency.
+    pub fn difference(self, other: Rgba) -> u32 {
+        let square = |a: u8, b: u8| u32::from(a.abs_diff(b)).pow(2);
+        let sum = square(self.r, other.r) + square(self.g, other.g) + square(self.b, other.b);
+        f64::from(sum / 3).sqrt().ceil() as u32
+    }
+
+    /// Changed as much as `from` is to become `to`, but as transparent as it was.
+    pub fn recolored(self, from: Rgba, to: Rgba) -> Rgba {
+        let moved = |c: u8, from: u8, to: u8| (i32::from(c) + i32::from(to) - i32::from(from)).clamp(0, 255) as u8;
+        Rgba {
+            r: moved(self.r, from.r, to.r),
+            g: moved(self.g, from.g, to.g),
+            b: moved(self.b, from.b, to.b),
+            a: self.a,
+        }
+    }
+
+    /// The color `part` of the way to another, 255 being all of it.
+    pub fn towards(self, to: Rgba, part: u8) -> Rgba {
+        let between = |a: u8, b: u8| (i32::from(a) + (i32::from(b) - i32::from(a)) * i32::from(part) / 255) as u8;
+        Rgba::new(between(self.r, to.r), between(self.g, to.g), between(self.b, to.b), between(self.a, to.a))
+    }
+
     pub fn with_opacity(self, opacity: u8) -> Rgba {
         Rgba { a: scale(self.a, opacity), ..self }
     }
@@ -134,5 +158,34 @@ mod tests {
         assert_eq!(Rgba::new(255, 128, 1, 255).premultiplied_argb(), 0xff_ff_80_01);
         assert_eq!(Rgba::new(255, 255, 255, 128).premultiplied_argb(), 0x80_80_80_80);
         assert_eq!(Rgba::new(200, 100, 50, 0).premultiplied_argb(), 0);
+    }
+
+    #[test]
+    fn recoloring_moves_a_color_as_far_as_another() {
+        let to = Rgba::new(200, 0, 90, 10);
+        let c = Rgba::new(250, 240, 100, 77).recolored(Rgba::new(255, 255, 80, 255), to);
+        assert_eq!(c, Rgba::new(195, 0, 110, 77), "its own transparency stays");
+        assert_eq!(Rgba::WHITE.recolored(Rgba::BLACK, Rgba::WHITE), Rgba::WHITE);
+    }
+
+    #[test]
+    fn difference_is_an_average_of_the_channels() {
+        let gray = |v| Rgba::new(v, v, v, 255);
+        assert_eq!(gray(230).difference(Rgba::WHITE), 25);
+        assert_eq!(Rgba::WHITE.difference(gray(230)), 25);
+        // 100 / 3 is 33, of which the root is 5.7.
+        assert_eq!(Rgba::new(10, 0, 0, 0).difference(Rgba::BLACK), 6);
+        assert_eq!(Rgba::new(0, 10, 0, 0).difference(Rgba::BLACK), 6);
+        assert_eq!(Rgba::new(0, 0, 10, 0).difference(Rgba::BLACK), 6);
+        assert_eq!(Rgba::new(10, 10, 20, 0).difference(Rgba::BLACK), 15);
+    }
+
+    #[test]
+    fn goes_part_of_the_way() {
+        let (from, to) = (Rgba::new(255, 10, 0, 50), Rgba::new(0, 20, 255, 90));
+        assert_eq!(from.towards(to, 0), from);
+        assert_eq!(from.towards(to, 255), to);
+        assert_eq!(from.towards(to, 51), Rgba::new(204, 12, 51, 58));
+        assert_eq!(Rgba::new(100, 200, 0, 0).towards(Rgba::new(200, 100, 0, 0), 128), Rgba::new(150, 150, 0, 0));
     }
 }

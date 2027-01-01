@@ -1,9 +1,11 @@
 //! The painting tools: what a press, drag and release on the canvas does.
 
 use crate::color::Rgba;
+use crate::curve::Curve;
 use crate::document::Document;
+use crate::gradient::{self, GradientKind};
 use crate::image::Image;
-use crate::raster::{self, Point, Shape};
+use crate::raster::{self, Point, Shape, Spot, to_spot};
 use crate::selection::{CombineMode, Selection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,15 +19,19 @@ pub enum Tool {
     Pencil,
     Brush,
     Eraser,
+    CloneStamp,
+    Recolor,
     Line,
     Rectangle,
+    RoundedRectangle,
     Ellipse,
     Fill,
+    Gradient,
     Picker,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 14] = [
+    pub const ALL: [Tool; 18] = [
         Tool::RectangleSelect,
         Tool::EllipseSelect,
         Tool::Lasso,
@@ -35,29 +41,34 @@ impl Tool {
         Tool::Pencil,
         Tool::Brush,
         Tool::Eraser,
+        Tool::CloneStamp,
+        Tool::Recolor,
         Tool::Line,
         Tool::Rectangle,
+        Tool::RoundedRectangle,
         Tool::Ellipse,
         Tool::Fill,
+        Tool::Gradient,
         Tool::Picker,
     ];
 
     /// Whether the line width matters to this tool.
     pub fn uses_width(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Line | Tool::Rectangle | Tool::Ellipse)
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::CloneStamp | Tool::Recolor | Tool::Line)
+            || self.uses_shape_style()
     }
 
     /// Whether this tool can draw soft edges. Rectangles lie on whole pixels.
     pub fn uses_antialias(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Line | Tool::Ellipse)
+        self.uses_width() && self != Tool::Rectangle
     }
 
     pub fn uses_shape_style(self) -> bool {
-        matches!(self, Tool::Rectangle | Tool::Ellipse)
+        matches!(self, Tool::Rectangle | Tool::RoundedRectangle | Tool::Ellipse)
     }
 
     pub fn uses_tolerance(self) -> bool {
-        matches!(self, Tool::MagicWand | Tool::Fill)
+        matches!(self, Tool::MagicWand | Tool::Recolor | Tool::Fill)
     }
 
     /// Whether this tool moves what is selected.
@@ -81,10 +92,14 @@ impl Tool {
             Tool::Pencil => "Pencil",
             Tool::Brush => "Paintbrush",
             Tool::Eraser => "Eraser",
-            Tool::Line => "Line",
+            Tool::CloneStamp => "Clone Stamp",
+            Tool::Recolor => "Recolor",
+            Tool::Line => "Line / Curve",
             Tool::Rectangle => "Rectangle",
+            Tool::RoundedRectangle => "Rounded Rectangle",
             Tool::Ellipse => "Ellipse",
             Tool::Fill => "Paint Bucket",
+            Tool::Gradient => "Gradient",
             Tool::Picker => "Color Picker",
         }
     }
@@ -109,6 +124,14 @@ enum Ink {
     /// Replace what was there.
     Replace(Rgba),
     Erase,
+    /// Copy what the stroke has as its source.
+    Clone,
+    /// Turn shades of one color into those of another.
+    Recolor {
+        from: Rgba,
+        to: Rgba,
+        tolerance: u32,
+    },
 }
 
 /// The keys held during a press.
@@ -134,6 +157,16 @@ struct Moving {
     from: Option<Point>,
 }
 
+/// Where the clone stamp copies from.
+#[derive(Clone, Copy)]
+struct CloneSource {
+    /// The id of the layer.
+    layer: u64,
+    at: Point,
+    /// From what is painted to what it copies; `None` until the first stroke.
+    offset: Option<Point>,
+}
+
 /// A drag in progress.
 struct Stroke {
     /// The active layer as it was when the drag began.
@@ -144,6 +177,52 @@ struct Stroke {
     last: Point,
     color: Rgba,
     other: Rgba,
+    /// For the clone stamp: an image, and how far off it copies from that.
+    source: Option<(Image, Point)>,
+}
+
+/// The corner nearest to `p` that makes a square with `from`.
+fn square(from: Point, p: Point) -> Point {
+    let (dx, dy) = (p.0 - from.0, p.1 - from.1);
+    let side = dx.abs().min(dy.abs());
+    (from.0 + side * dx.signum(), from.1 + side * dy.signum())
+}
+
+/// `p` turned around `center` to a whole number of steps of 15 degrees.
+fn snapped(center: Spot, p: Spot) -> Spot {
+    let (dx, dy) = (p.0 - center.0, p.1 - center.1);
+    let step = std::f64::consts::PI / 12.0;
+    let (sin, cos) = ((dy.atan2(dx) / step).round() * step).sin_cos();
+    let length = dx.hypot(dy);
+    (center.0 + length * cos, center.1 + length * sin)
+}
+
+/// What the pointer does to a figure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    Nothing,
+    /// Draws it: the end follows the pointer.
+    End,
+    Handle(usize),
+}
+
+/// A line or gradient. It can be changed by its handles until something else
+/// happens to the picture, which already shows it.
+struct Figure {
+    tool: Tool,
+    /// The active layer without it.
+    base: Image,
+    /// The ends, and for a line two places between them.
+    points: Vec<Spot>,
+    /// How a line bends, once it does.
+    curve: Option<Curve>,
+    /// How it will, if the handle being held is the first one to move.
+    bends: Curve,
+    /// Whether the secondary color comes first.
+    swapped: bool,
+    hold: Hold,
+    /// [`Document::changes`] when it was drawn.
+    changes: u64,
 }
 
 pub struct Editor {
@@ -160,6 +239,13 @@ pub struct Editor {
     pub tolerance: u8,
     /// What the selection tools do, unless a key says otherwise.
     pub combine: CombineMode,
+    pub gradient: GradientKind,
+    /// Whether gradients change the transparency instead of the colors.
+    pub gradient_alpha: bool,
+    /// From how far a press still takes a handle, in image pixels.
+    pub handle_reach: f64,
+    figure: Option<Figure>,
+    clone_source: Option<CloneSource>,
     stroke: Option<Stroke>,
     selecting: Option<Selecting>,
     moving: Option<Moving>,
@@ -177,6 +263,11 @@ impl Editor {
             antialias: true,
             tolerance: 50,
             combine: CombineMode::Replace,
+            gradient: GradientKind::Linear,
+            gradient_alpha: false,
+            handle_reach: 8.0,
+            figure: None,
+            clone_source: None,
             stroke: None,
             selecting: None,
             moving: None,
@@ -185,6 +276,7 @@ impl Editor {
 
     pub fn swap_colors(&mut self) {
         std::mem::swap(&mut self.primary, &mut self.secondary);
+        self.update_figure();
     }
 
     /// A button press at image pixel `p`. The secondary (right) button
@@ -198,11 +290,22 @@ impl Editor {
     pub fn press_with(&mut self, p: Point, secondary: bool, keys: Keys) {
         let (color, other) = if secondary { (self.secondary, self.primary) } else { (self.primary, self.secondary) };
         match self.tool {
+            Tool::Line | Tool::Gradient => self.press_figure(p, secondary),
             Tool::Picker => {
                 if let Some(c) = self.doc.active_image().get(p.0, p.1) {
                     *(if secondary { &mut self.secondary } else { &mut self.primary }) = c;
                 }
             }
+            Tool::Recolor if keys.ctrl => {
+                if let Some(c) = self.doc.active_image().get(p.0, p.1) {
+                    let picked = if secondary { &mut self.secondary } else { &mut self.primary };
+                    *picked = Rgba { a: picked.a, ..c };
+                }
+            }
+            Tool::CloneStamp if keys.ctrl => {
+                self.clone_source = Some(CloneSource { layer: self.doc.active_layer_id(), at: p, offset: None });
+            }
+            Tool::CloneStamp if self.clone_source().is_none() => {}
             Tool::Fill => {
                 let points = raster::flood(self.doc.active_image(), p, self.tolerance, self.doc.selection());
                 if !points.is_empty() {
@@ -229,7 +332,8 @@ impl Editor {
                 self.doc.checkpoint();
                 let base = self.doc.active_image().clone();
                 let painted = vec![0; base.pixels().len()];
-                self.stroke = Some(Stroke { base, painted, start: p, last: p, color, other });
+                let source = self.take_clone_source(p);
+                self.stroke = Some(Stroke { base, painted, start: p, last: p, color, other, source });
                 self.draw(p);
             }
         }
@@ -237,8 +341,15 @@ impl Editor {
 
     /// The pointer moved to `p` with the button held.
     pub fn drag(&mut self, p: Point) {
+        self.drag_with(p, false);
+    }
+
+    /// The same; `constrained` makes boxes square and turns lines and
+    /// gradients in steps of 15 degrees.
+    pub fn drag_with(&mut self, p: Point, constrained: bool) {
         if let Some(mut selecting) = self.selecting.take() {
-            selecting.trace.push(p);
+            let boxed = matches!(self.tool, Tool::RectangleSelect | Tool::EllipseSelect);
+            selecting.trace.push(if constrained && boxed { square(selecting.trace[0], p) } else { p });
             self.doc.show_selection(self.drawn_selection(&selecting));
             self.selecting = Some(selecting);
         } else if let Some(mut moving) = self.moving.take() {
@@ -251,8 +362,11 @@ impl Editor {
                 self.doc.move_lifted((from.0 + dx, from.1 + dy));
             }
             self.moving = Some(moving);
-        } else if self.stroke.is_some() {
-            self.draw(p);
+        } else if let Some(stroke) = &self.stroke {
+            let to = if constrained && self.tool.uses_shape_style() { square(stroke.start, p) } else { p };
+            self.draw(to);
+        } else {
+            self.drag_figure(to_spot(p), constrained);
         }
     }
 
@@ -264,6 +378,183 @@ impl Editor {
         }
         self.moving = None;
         self.stroke = None;
+        if let Some(figure) = &mut self.figure {
+            figure.hold = Hold::Nothing;
+            // Nobody could tell the handles of a dot apart.
+            if figure.tool == Tool::Line && figure.points.iter().all(|p| *p == figure.points[0]) {
+                self.figure = None;
+            }
+        }
+    }
+
+    /// Another picture, to start with afresh.
+    pub fn set_document(&mut self, doc: Document) {
+        self.release();
+        self.figure = None;
+        self.clone_source = None;
+        self.doc = doc;
+    }
+
+    /// Where the clone stamp copies from, if that layer still exists.
+    pub fn clone_source(&self) -> Option<Point> {
+        self.clone_source.filter(|s| self.doc.layer_by_id(s.layer).is_some()).map(|s| s.at)
+    }
+
+    /// What a clone stamp stroke that starts at `p` copies, and how far off.
+    fn take_clone_source(&mut self, p: Point) -> Option<(Image, Point)> {
+        let source = self.clone_source.as_mut().filter(|_| self.tool == Tool::CloneStamp)?;
+        let offset = *source.offset.get_or_insert((source.at.0 - p.0, source.at.1 - p.1));
+        Some((self.doc.layer_by_id(source.layer)?.image.clone(), offset))
+    }
+
+    // Figures with handles ----------------------------------------------------
+
+    /// The figure, if it can still be changed.
+    fn current_figure(&self) -> Option<&Figure> {
+        self.figure.as_ref().filter(|f| f.tool == self.tool && f.changes == self.doc.changes())
+    }
+
+    /// Where the handles are that can be dragged now.
+    pub fn handles(&self) -> &[Spot] {
+        self.current_figure().filter(|f| f.hold == Hold::Nothing).map_or(&[], |f| &f.points)
+    }
+
+    /// The handle that a press at `p` would take.
+    pub fn handle_at(&self, p: Point) -> Option<usize> {
+        let p = to_spot(p);
+        let distances = self.handles().iter().map(|h| (h.0 - p.0).hypot(h.1 - p.1)).enumerate();
+        let near = distances.filter(|(_, d)| *d <= self.handle_reach);
+        // Of two in the same place, the last.
+        near.rev().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+    }
+
+    fn press_figure(&mut self, p: Point, secondary: bool) {
+        if let (Some(i), Some(figure)) = (self.handle_at(p), &mut self.figure) {
+            figure.hold = Hold::Handle(i);
+            figure.bends = if secondary { Curve::Bezier } else { Curve::Spline };
+            if figure.tool == Tool::Gradient && secondary {
+                figure.swapped = !figure.swapped;
+                self.update_figure();
+            }
+            return;
+        }
+        self.doc.checkpoint();
+        self.figure = Some(Figure {
+            tool: self.tool,
+            base: self.doc.active_image().clone(),
+            points: vec![to_spot(p); if self.tool == Tool::Line { 4 } else { 2 }],
+            curve: None,
+            bends: Curve::Spline,
+            swapped: secondary,
+            hold: Hold::End,
+            changes: self.doc.changes(),
+        });
+        self.update_figure();
+    }
+
+    fn drag_figure(&mut self, p: Spot, constrained: bool) {
+        let Some(figure) = &mut self.figure else { return };
+        // The point around which it turns.
+        let center = match figure.hold {
+            Hold::End => Some(figure.points[0]),
+            Hold::Handle(i) if figure.tool == Tool::Gradient => Some(figure.points[1 - i]),
+            _ => None,
+        };
+        let p = center.filter(|_| constrained).map_or(p, |center| snapped(center, p));
+        match figure.hold {
+            Hold::Nothing => return,
+            Hold::Handle(i) => {
+                figure.points[i] = p;
+                if figure.tool == Tool::Line {
+                    figure.curve.get_or_insert(figure.bends);
+                }
+            }
+            Hold::End => {
+                let (start, end) = (figure.points[0], p);
+                let last = figure.points.len() - 1;
+                for (i, point) in figure.points.iter_mut().enumerate() {
+                    let t = i as f64 / last as f64;
+                    *point = (start.0 + (end.0 - start.0) * t, start.1 + (end.1 - start.1) * t);
+                }
+            }
+        }
+        self.update_figure();
+    }
+
+    /// Draws the figure again, with the settings as they are now. Returns
+    /// whether there is one.
+    pub fn update_figure(&mut self) -> bool {
+        if self.current_figure().is_none() {
+            return false;
+        }
+        let Some(figure) = self.figure.take() else { return false };
+        *self.doc.active_image_mut() = figure.base.clone();
+        let (color, other) =
+            if figure.swapped { (self.secondary, self.primary) } else { (self.primary, self.secondary) };
+        match figure.tool {
+            Tool::Gradient => self.paint_gradient(&figure, color, other),
+            _ => self.paint_path(&figure, color),
+        }
+        self.figure = Some(figure);
+        true
+    }
+
+    /// Leaves the figure as it is, without its handles.
+    pub fn finish_figure(&mut self) {
+        self.figure = None;
+    }
+
+    /// Takes the figure back. Returns whether there was one.
+    pub fn cancel_figure(&mut self) -> bool {
+        let found = self.current_figure().is_some();
+        if found {
+            self.doc.undo();
+            self.figure = None;
+        }
+        found
+    }
+
+    fn paint_path(&mut self, figure: &Figure, color: Rgba) {
+        let [a, b, c, d] = figure.points[..] else { return };
+        let path = figure.curve.map_or_else(|| vec![a, d], |curve| curve.line(&[a, b, c, d]));
+        let painted = vec![0; figure.base.pixels().len()];
+        let mut stroke = Stroke {
+            base: figure.base.clone(),
+            painted,
+            start: (0, 0),
+            last: (0, 0),
+            color,
+            other: color,
+            source: None,
+        };
+        for (from, to) in path.iter().zip(&path[1..]) {
+            self.paint_line(&mut stroke, *from, *to, self.width, Ink::Blend(color));
+        }
+    }
+
+    fn paint_gradient(&mut self, figure: &Figure, color: Rgba, other: Rgba) {
+        let position = gradient::position(self.gradient, figure.points[0], figure.points[1]);
+        // For a change of transparency: how much stays at either end. The
+        // secondary color counts the other way round.
+        let (mut first, mut last) = (self.primary.a, 255 - self.secondary.a);
+        if figure.swapped {
+            std::mem::swap(&mut first, &mut last);
+        }
+        let (width, alpha_only) = (self.doc.width() as usize, self.gradient_alpha);
+        let (image, selection) = self.doc.paintable();
+        for (i, pixel) in image.pixels_mut().iter_mut().enumerate() {
+            if selection.is_some_and(|s| !s.mask()[i]) {
+                continue;
+            }
+            let t = position(((i % width) as i32, (i / width) as i32));
+            *pixel = if alpha_only {
+                let steps = (t * 255.0) as i32;
+                let stays = i32::from(first) + (i32::from(last) - i32::from(first)) * steps / 255;
+                pixel.with_opacity(stays as u8)
+            } else {
+                gradient::mix(color, other, t).over(*pixel)
+            };
+        }
     }
 
     /// Moves what is selected by (dx, dy), as the arrow keys do. Returns
@@ -315,22 +606,32 @@ impl Editor {
     fn draw(&mut self, p: Point) {
         let Some(mut stroke) = self.stroke.take() else { return };
         let ink = Ink::Blend(stroke.color);
+        let (last, to) = (to_spot(stroke.last), to_spot(p));
         match self.tool {
             Tool::Pencil => {
                 let color = stroke.color;
-                self.paint_line(&mut stroke, p, 1, Ink::Replace(color));
+                self.paint_line(&mut stroke, last, to, 1, Ink::Replace(color));
             }
-            Tool::Brush => self.paint_line(&mut stroke, p, self.width, ink),
-            Tool::Eraser => self.paint_line(&mut stroke, p, self.width, Ink::Erase),
+            Tool::Brush => self.paint_line(&mut stroke, last, to, self.width, ink),
+            Tool::Eraser => self.paint_line(&mut stroke, last, to, self.width, Ink::Erase),
+            Tool::CloneStamp => {
+                self.paint_line(&mut stroke, last, to, self.width, Ink::Clone);
+                if let (Some(source), Some((_, offset))) = (&mut self.clone_source, &stroke.source) {
+                    source.at = (p.0 + offset.0, p.1 + offset.1);
+                }
+            }
+            Tool::Recolor => {
+                let (from, to_color) = (stroke.other, stroke.color);
+                // More would also change what has the new color already.
+                let tolerance = (u32::from(self.tolerance) * 256 / 100).min(from.difference(to_color));
+                let ink = Ink::Recolor { from, to: to_color, tolerance };
+                self.paint_line(&mut stroke, last, to, self.width, ink);
+            }
             _ => {
                 // Shapes are drawn afresh from the start point on every move.
                 *self.doc.active_image_mut() = stroke.base.clone();
-                stroke.painted.fill(0);
                 match self.tool {
-                    Tool::Line => {
-                        stroke.last = stroke.start;
-                        self.paint_line(&mut stroke, p, self.width, ink);
-                    }
+                    Tool::RoundedRectangle => self.paint_shape(&stroke, Shape::RoundedRectangle, p),
                     Tool::Rectangle => self.paint_shape(&stroke, Shape::Rectangle, p),
                     _ => self.paint_shape(&stroke, Shape::Ellipse, p),
                 }
@@ -340,22 +641,23 @@ impl Editor {
         self.stroke = Some(stroke);
     }
 
-    fn paint_line(&mut self, stroke: &mut Stroke, to: Point, width: u32, ink: Ink) {
+    fn paint_line(&mut self, stroke: &mut Stroke, from: Spot, to: Spot, width: u32, ink: Ink) {
         if self.antialias && self.tool.uses_antialias() {
             let size = (self.doc.width(), self.doc.height());
-            self.plot(stroke, raster::smooth_line(stroke.last, to, width, size), ink);
+            self.plot(stroke, raster::smooth_segment(from, to, width, size), ink);
             return;
         }
         let tip = raster::tip(width);
-        for (x, y) in raster::line(stroke.last, to) {
+        let pixel = |p: Spot| (p.0.round() as i32, p.1.round() as i32);
+        for (x, y) in raster::line(pixel(from), pixel(to)) {
             self.plot(stroke, tip.iter().map(|(dx, dy)| ((x + dx, y + dy), 255)), ink);
         }
     }
 
     fn paint_shape(&mut self, stroke: &Stroke, shape: Shape, to: Point) {
         // Every pixel, with how much outline and how much inside is in it.
-        let points = if self.antialias && shape == Shape::Ellipse {
-            raster::smooth_ellipse(stroke.start, to, self.width)
+        let points = if self.antialias && self.tool.uses_antialias() {
+            raster::smooth_shape(shape, stroke.start, to, self.width)
         } else {
             let (outline, inside) = raster::shape(shape, stroke.start, to, self.width);
             let outline = outline.into_iter().map(|p| (p, 255, 0));
@@ -399,6 +701,14 @@ impl Editor {
                 Ink::Replace(c) => c,
                 Ink::Erase if covered == 255 => Rgba::TRANSPARENT,
                 Ink::Erase => below.with_opacity(255 - covered),
+                Ink::Clone => {
+                    let copied = stroke.source.as_ref().and_then(|(image, by)| image.get(x + by.0, y + by.1));
+                    copied.unwrap_or(Rgba::TRANSPARENT).with_opacity(covered).over(below)
+                }
+                Ink::Recolor { from, to, tolerance } if below.difference(from) <= tolerance => {
+                    below.towards(below.recolored(from, to), covered)
+                }
+                Ink::Recolor { .. } => below,
             };
         }
     }
@@ -453,10 +763,14 @@ mod tests {
                 "Pencil",
                 "Paintbrush",
                 "Eraser",
-                "Line",
+                "Clone Stamp",
+                "Recolor",
+                "Line / Curve",
                 "Rectangle",
+                "Rounded Rectangle",
                 "Ellipse",
                 "Paint Bucket",
+                "Gradient",
                 "Color Picker"
             ]
         );
@@ -664,10 +978,33 @@ mod tests {
     #[test]
     fn tools_know_which_options_they_use() {
         let using = |f: fn(Tool) -> bool| Tool::ALL.into_iter().filter(|t| f(*t)).collect::<Vec<_>>();
-        assert_eq!(using(Tool::uses_width), [Tool::Brush, Tool::Eraser, Tool::Line, Tool::Rectangle, Tool::Ellipse]);
-        assert_eq!(using(Tool::uses_antialias), [Tool::Brush, Tool::Eraser, Tool::Line, Tool::Ellipse]);
-        assert_eq!(using(Tool::uses_shape_style), [Tool::Rectangle, Tool::Ellipse]);
-        assert_eq!(using(Tool::uses_tolerance), [Tool::MagicWand, Tool::Fill]);
+        assert_eq!(
+            using(Tool::uses_width),
+            [
+                Tool::Brush,
+                Tool::Eraser,
+                Tool::CloneStamp,
+                Tool::Recolor,
+                Tool::Line,
+                Tool::Rectangle,
+                Tool::RoundedRectangle,
+                Tool::Ellipse
+            ]
+        );
+        assert_eq!(
+            using(Tool::uses_antialias),
+            [
+                Tool::Brush,
+                Tool::Eraser,
+                Tool::CloneStamp,
+                Tool::Recolor,
+                Tool::Line,
+                Tool::RoundedRectangle,
+                Tool::Ellipse
+            ]
+        );
+        assert_eq!(using(Tool::uses_shape_style), [Tool::Rectangle, Tool::RoundedRectangle, Tool::Ellipse]);
+        assert_eq!(using(Tool::uses_tolerance), [Tool::MagicWand, Tool::Recolor, Tool::Fill]);
         assert_eq!(using(Tool::selects), [Tool::RectangleSelect, Tool::EllipseSelect, Tool::Lasso, Tool::MagicWand]);
     }
 
@@ -917,5 +1254,485 @@ mod tests {
             assert_eq!(at(&e, 1, 0), faint(RED, 101, Rgba::WHITE), "{style:?}");
             assert_eq!(at(&e, 0, 0), Rgba::WHITE, "{style:?}");
         }
+    }
+
+    fn spots(points: &[Point]) -> Vec<Spot> {
+        points.iter().map(|p| (f64::from(p.0), f64::from(p.1))).collect()
+    }
+
+    /// An editor in which a line from (0, 0) to (6, 0) was just drawn.
+    fn with_line() -> Editor {
+        let mut e = editor(Tool::Line);
+        e.handle_reach = 1.0;
+        drag(&mut e, &[(0, 0), (6, 6), (6, 0)], false, PLAIN);
+        e
+    }
+
+    #[test]
+    fn a_line_can_be_bent_by_its_handles() {
+        let mut e = with_line();
+        assert_eq!(e.handles(), spots(&[(0, 0), (2, 0), (4, 0), (6, 0)]));
+        assert_eq!(count(&e, RED), 7);
+        drag(&mut e, &[(2, 0), (2, 4)], false, PLAIN);
+        assert_eq!(e.handles(), spots(&[(0, 0), (2, 4), (4, 0), (6, 0)]));
+        for p in [(0, 0), (2, 4), (4, 0), (6, 0)] {
+            assert_eq!(at(&e, p.0, p.1), RED, "{p:?}");
+        }
+        assert_eq!(at(&e, 2, 0), Rgba::WHITE);
+        assert_eq!(e.doc.undo_steps(), 1);
+        e.doc.undo();
+        assert_eq!(count(&e, Rgba::WHITE), 64);
+        assert!(e.handles().is_empty());
+    }
+
+    #[test]
+    fn the_right_button_makes_a_bezier_curve() {
+        let mut e = with_line();
+        drag(&mut e, &[(2, 0), (2, 4)], true, PLAIN);
+        assert_eq!((at(&e, 0, 0), at(&e, 2, 4), at(&e, 6, 0)), (RED, Rgba::WHITE, RED));
+        // It stays one, whatever button comes next.
+        drag(&mut e, &[(4, 0), (4, 4)], false, PLAIN);
+        assert_eq!((at(&e, 3, 3), at(&e, 2, 4)), (RED, Rgba::WHITE));
+    }
+
+    #[test]
+    fn a_handle_has_to_be_near() {
+        let mut e = with_line();
+        assert_eq!(e.handle_at((2, 1)), Some(1));
+        assert_eq!(e.handle_at((2, 2)), None);
+        e.handle_reach = 9.0;
+        assert_eq!(e.handle_at((3, 1)), Some(2), "the last of the nearest");
+        assert_eq!(e.handle_at((1, 0)), Some(1));
+        e.handle_reach = 1.0;
+        // Only clicking a handle changes nothing.
+        let before = e.doc.active_image().clone();
+        drag(&mut e, &[(2, 1)], false, PLAIN);
+        assert_eq!((e.doc.active_image(), e.doc.undo_steps()), (&before, 1));
+        drag(&mut e, &[(0, 5), (6, 5)], false, PLAIN);
+        assert_eq!((e.doc.undo_steps(), count(&e, RED)), (2, 14), "a second line");
+        assert_eq!(e.handles()[0], (0.0, 5.0));
+    }
+
+    #[test]
+    fn a_dot_has_no_handles() {
+        let mut e = editor(Tool::Line);
+        drag(&mut e, &[(3, 3)], false, PLAIN);
+        assert!(e.handles().is_empty());
+        assert_eq!(count(&e, RED), 1);
+    }
+
+    #[test]
+    fn no_handles_while_drawing() {
+        let mut e = editor(Tool::Line);
+        e.press((0, 0), false);
+        e.drag((6, 0));
+        assert!(e.handles().is_empty());
+        e.release();
+        assert_eq!(e.handles().len(), 4);
+        e.press((0, 0), false);
+        assert!(e.handles().is_empty());
+    }
+
+    #[test]
+    fn new_settings_change_the_line_that_has_handles() {
+        let mut e = with_line();
+        e.width = 3;
+        e.primary = BLUE;
+        e.update_figure();
+        assert_eq!((count(&e, RED), at(&e, 3, 1)), (0, BLUE));
+        e.swap_colors();
+        assert_eq!(at(&e, 3, 1), e.primary);
+        e.finish_figure();
+        assert!(e.handles().is_empty());
+        e.width = 1;
+        e.update_figure();
+        assert_eq!(at(&e, 3, 1), e.primary, "it is done");
+    }
+
+    #[test]
+    fn escape_takes_the_line_back() {
+        let mut e = with_line();
+        assert!(e.cancel_figure());
+        assert_eq!(count(&e, RED), 0);
+        assert!(!e.doc.can_undo() && !e.cancel_figure());
+    }
+
+    #[test]
+    fn other_changes_end_the_line() {
+        let changes: [fn(&mut Editor); 6] = [
+            |e| e.doc.select_all(),
+            |e| e.doc.adjust(|c| c),
+            |e| e.doc.preview(|c| c),
+            |e| e.doc.set_active(0),
+            |e| e.doc.mark_saved(),
+            |e| e.tool = Tool::Brush,
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut e = editor(Tool::Line);
+            e.doc.add_layer();
+            drag(&mut e, &[(0, 0), (6, 0)], false, PLAIN);
+            e.doc.set_active(1);
+            assert_eq!(e.handles().len(), 4, "the same layer");
+            change(&mut e);
+            assert!(e.handles().is_empty() && e.handle_at((0, 0)).is_none(), "change {i}");
+            let before = e.doc.active_image().clone();
+            e.width = 5;
+            e.update_figure();
+            assert_eq!(e.doc.active_image(), &before, "change {i}");
+            // Nor does it come back later.
+            e.doc.adjust(|c| c);
+            assert!(e.handles().is_empty(), "change {i}");
+        }
+    }
+
+    fn with_gradient(secondary: bool) -> Editor {
+        let mut e = editor(Tool::Gradient);
+        e.handle_reach = 1.0;
+        e.secondary = BLUE;
+        drag(&mut e, &[(0, 0), (3, 3), (7, 0)], secondary, PLAIN);
+        e
+    }
+
+    #[test]
+    fn gradient_goes_from_one_color_to_the_other() {
+        let e = with_gradient(false);
+        for y in 0..8 {
+            assert_eq!((at(&e, 0, y), at(&e, 7, y)), (RED, BLUE));
+        }
+        assert_eq!(at(&e, 3, 0), crate::gradient::mix(RED, BLUE, 3.0 / 7.0));
+        assert_eq!(e.handles(), spots(&[(0, 0), (7, 0)]));
+        let e = with_gradient(true);
+        assert_eq!((at(&e, 0, 0), at(&e, 7, 0)), (BLUE, RED));
+    }
+
+    #[test]
+    fn gradient_handles_move_and_swap() {
+        let mut e = with_gradient(false);
+        drag(&mut e, &[(7, 0), (0, 7)], false, PLAIN);
+        assert_eq!((at(&e, 7, 0), at(&e, 7, 7)), (RED, BLUE));
+        drag(&mut e, &[(0, 0)], true, PLAIN);
+        assert_eq!((at(&e, 7, 0), at(&e, 7, 7)), (BLUE, RED), "the right button swaps the colors");
+        assert_eq!(e.doc.undo_steps(), 1);
+    }
+
+    #[test]
+    fn gradient_kinds_and_selection() {
+        let mut e = with_gradient(false);
+        e.gradient = GradientKind::Radial;
+        e.update_figure();
+        assert_eq!(at(&e, 0, 7), BLUE);
+        let mut e = editor(Tool::Gradient);
+        e.doc.select(Some(Selection::from_points(8, 8, [(0, 0), (7, 7)])));
+        drag(&mut e, &[(0, 0), (7, 0)], false, PLAIN);
+        assert_eq!(count(&e, Rgba::WHITE), 62);
+    }
+
+    #[test]
+    fn gradient_blends_see_through_colors() {
+        let mut e = editor(Tool::Gradient);
+        (e.primary, e.secondary) = (HALF_RED, HALF_RED);
+        drag(&mut e, &[(0, 0), (7, 0)], false, PLAIN);
+        assert_eq!(count(&e, HALF_RED.over(Rgba::WHITE)), 64);
+    }
+
+    #[test]
+    fn gradient_of_transparency_keeps_the_colors() {
+        let mut e = editor(Tool::Gradient);
+        e.gradient_alpha = true;
+        drag(&mut e, &[(0, 0), (7, 0)], false, PLAIN);
+        assert_eq!((at(&e, 0, 0), at(&e, 7, 0).a), (Rgba::WHITE, 0));
+        // 3/7 of 255, rounded down, is 109.
+        assert_eq!(at(&e, 3, 0), Rgba::WHITE.with_opacity(255 - 109));
+        e.doc.undo();
+        drag(&mut e, &[(0, 0), (7, 0)], true, PLAIN);
+        assert_eq!((at(&e, 0, 0).a, at(&e, 7, 0)), (0, Rgba::WHITE));
+    }
+
+    #[test]
+    fn gradient_of_transparency_starts_as_opaque_as_the_color() {
+        let mut e = editor(Tool::Gradient);
+        (e.gradient_alpha, e.primary) = (true, HALF_RED);
+        drag(&mut e, &[(0, 0), (7, 0)], false, PLAIN);
+        // 109/255 of the way from 128 to 0.
+        assert_eq!((at(&e, 0, 0).a, at(&e, 3, 0).a, at(&e, 7, 0).a), (128, 74, 0));
+    }
+
+    #[test]
+    fn rounded_rectangle_tool() {
+        for antialias in [false, true] {
+            let mut e = editor(Tool::RoundedRectangle);
+            e.antialias = antialias;
+            drag(&mut e, &[(0, 0), (7, 7)], false, PLAIN);
+            assert_eq!((at(&e, 0, 0), at(&e, 3, 3)), (Rgba::WHITE, Rgba::WHITE));
+            assert!(at(&e, 3, 0).g < 20, "nearly or wholly red");
+            assert_eq!(count(&e, RED) + count(&e, Rgba::WHITE) == 64, !antialias);
+        }
+    }
+
+    #[test]
+    fn handles_divide_the_line_evenly() {
+        let mut e = editor(Tool::Line);
+        drag(&mut e, &[(1, 2), (7, 5)], false, PLAIN);
+        assert_eq!(e.handles(), spots(&[(1, 2), (3, 3), (5, 4), (7, 5)]));
+        e.handle_reach = 1.0;
+        for (i, p) in [(1, 2), (3, 3), (5, 4), (7, 5)].into_iter().enumerate() {
+            assert_eq!(e.handle_at(p), Some(i));
+        }
+    }
+
+    #[test]
+    fn gradient_down_the_picture() {
+        let mut e = editor(Tool::Gradient);
+        e.secondary = BLUE;
+        drag(&mut e, &[(0, 0), (0, 7)], false, PLAIN);
+        for y in 0..8 {
+            assert_eq!(at(&e, 3, y), crate::gradient::mix(RED, BLUE, f64::from(y) / 7.0));
+        }
+    }
+
+    #[test]
+    fn rounded_rectangle_is_no_ellipse() {
+        let mut e = editor(Tool::RoundedRectangle);
+        e.doc = Document::new(30, 30);
+        drag(&mut e, &[(0, 0), (29, 29)], false, PLAIN);
+        assert_eq!((at(&e, 10, 0), at(&e, 0, 10), at(&e, 0, 0)), (RED, RED, Rgba::WHITE));
+    }
+
+    fn drag_constrained(e: &mut Editor, from: Point, to: Point) {
+        e.press(from, false);
+        e.drag_with(to, true);
+        e.release();
+    }
+
+    #[test]
+    fn constrained_boxes_are_square() {
+        for (from, to, left_top) in [((1, 1), (6, 3), (1, 1)), ((6, 6), (1, 4), (4, 4)), ((1, 6), (3, 0), (1, 4))] {
+            for tool in [Tool::RectangleSelect, Tool::EllipseSelect] {
+                let mut e = editor(tool);
+                drag_constrained(&mut e, from, to);
+                let bounds = e.doc.selection().unwrap().bounds();
+                assert_eq!(bounds, Some((left_top.0, left_top.1, 3, 3)), "{tool:?}");
+            }
+            for tool in [Tool::Rectangle, Tool::RoundedRectangle, Tool::Ellipse] {
+                let mut e = editor(tool);
+                e.shape_style = ShapeStyle::Filled;
+                drag_constrained(&mut e, from, to);
+                let red = reds(&e);
+                let (xs, ys) = (red.iter().map(|p| p.0), red.iter().map(|p| p.1));
+                let found = (xs.clone().min(), xs.max(), ys.clone().min(), ys.max());
+                let (x, y) = (left_top.0 as i32, left_top.1 as i32);
+                assert_eq!(found, (Some(x), Some(x + 2), Some(y), Some(y + 2)), "{tool:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_constrained_box_without_width_is_one_pixel() {
+        for to in [(3, 6), (0, 3)] {
+            let mut e = editor(Tool::RectangleSelect);
+            drag_constrained(&mut e, (3, 3), to);
+            assert_eq!(selected(&e), [(3, 3)]);
+        }
+    }
+
+    fn assert_near(p: Spot, q: Spot) {
+        assert!((p.0 - q.0).hypot(p.1 - q.1) < 1e-9, "{p:?} is not {q:?}");
+    }
+
+    #[test]
+    fn constrained_lines_turn_in_steps_of_15_degrees() {
+        for tool in [Tool::Line, Tool::Gradient] {
+            let mut e = editor(tool);
+            drag_constrained(&mut e, (1, 1), (4, 5));
+            // 53° becomes 60°; the length stays 5.
+            assert_near(*e.handles().last().unwrap(), (3.5, 1.0 + 5.0 * 0.75_f64.sqrt()));
+            assert_eq!(e.handles()[0], (1.0, 1.0));
+            let mut e = editor(tool);
+            drag_constrained(&mut e, (0, 1), (8, 0));
+            assert_near(*e.handles().last().unwrap(), (65_f64.sqrt(), 1.0));
+        }
+    }
+
+    #[test]
+    fn constrained_gradient_handles_turn_around_the_other() {
+        let mut e = with_gradient(false);
+        drag_constrained(&mut e, (7, 0), (1, 8));
+        // 83° becomes 90°.
+        assert_near(e.handles()[1], (0.0, 65_f64.sqrt()));
+        let mut e = with_gradient(false);
+        drag_constrained(&mut e, (0, 0), (6, 8));
+        assert_near(e.handles()[0], (7.0, 65_f64.sqrt()));
+        assert_eq!(e.handles()[1], (7.0, 0.0));
+    }
+
+    #[test]
+    fn other_drags_are_not_constrained() {
+        let mut e = with_line();
+        drag_constrained(&mut e, (2, 0), (3, 5));
+        assert_eq!(e.handles()[1], (3.0, 5.0));
+        let mut e = editor(Tool::Pencil);
+        drag_constrained(&mut e, (0, 0), (7, 3));
+        assert_eq!(at(&e, 7, 3), RED);
+        let mut e = with_red_dot_selected(Tool::MovePixels);
+        drag_constrained(&mut e, (0, 0), (4, 1));
+        assert_eq!(reds(&e), [(5, 2)]);
+    }
+
+    /// A white picture with a red dot at (1, 1), which the clone stamp copies.
+    fn cloning() -> Editor {
+        let mut e = editor(Tool::CloneStamp);
+        e.doc.active_image_mut().set(1, 1, RED);
+        drag(&mut e, &[(1, 1), (4, 4)], false, CTRL);
+        assert_eq!((e.clone_source(), count(&e, RED), e.doc.undo_steps()), (Some((1, 1)), 1, 0));
+        e
+    }
+
+    #[test]
+    fn clone_stamp_copies_from_its_source() {
+        let mut e = cloning();
+        e.press((5, 5), false);
+        assert_eq!((reds(&e), e.clone_source()), (vec![(1, 1), (5, 5)], Some((1, 1))));
+        e.drag((6, 7));
+        assert_eq!((count(&e, RED), e.clone_source()), (2, Some((2, 3))));
+        e.release();
+        // The next stroke goes on beside the last, wherever it starts.
+        e.doc.active_image_mut().set(0, 2, RED);
+        drag(&mut e, &[(4, 6)], false, PLAIN);
+        assert_eq!((at(&e, 4, 6), e.clone_source()), (RED, Some((0, 2))));
+        // A new source starts afresh.
+        drag(&mut e, &[(1, 1)], false, CTRL);
+        drag(&mut e, &[(7, 0)], false, PLAIN);
+        assert_eq!(at(&e, 7, 0), RED);
+    }
+
+    #[test]
+    fn clone_stamp_does_not_copy_its_own_stroke() {
+        let mut e = cloning();
+        drag(&mut e, &[(2, 1), (3, 1), (6, 1)], false, PLAIN);
+        assert_eq!(reds(&e), [(1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn clone_stamp_needs_a_source() {
+        let mut e = editor(Tool::CloneStamp);
+        drag(&mut e, &[(2, 1), (3, 1)], false, PLAIN);
+        assert_eq!((e.clone_source(), e.doc.undo_steps()), (None, 0));
+    }
+
+    #[test]
+    fn clone_stamp_copies_from_its_own_layer() {
+        let mut e = cloning();
+        e.doc.add_layer();
+        drag(&mut e, &[(5, 5), (6, 5)], false, PLAIN);
+        assert_eq!((at(&e, 5, 5), at(&e, 6, 5), at(&e, 1, 1)), (RED, Rgba::WHITE, Rgba::TRANSPARENT));
+        // It knows the layer in another place, and its copies apart.
+        e.doc.move_layer_down();
+        assert!(e.clone_source().is_some());
+        e.doc.set_active(1);
+        e.doc.duplicate_layer();
+        assert!(e.clone_source().is_some());
+        e.doc.set_active(1);
+        e.doc.delete_layer();
+        assert_eq!(e.clone_source(), None);
+        e.doc.undo();
+        assert!(e.clone_source().is_some());
+    }
+
+    #[test]
+    fn clone_stamp_tells_all_layers_apart() {
+        let mut e = editor(Tool::CloneStamp);
+        e.doc.add_layer();
+        e.doc.active_image_mut().set(1, 1, RED);
+        drag(&mut e, &[(1, 1)], false, CTRL);
+        e.doc.add_layer();
+        drag(&mut e, &[(5, 5)], false, PLAIN);
+        assert_eq!(at(&e, 5, 5), RED);
+        e.doc.set_active(1);
+        e.doc.delete_layer();
+        assert_eq!(e.clone_source(), None);
+    }
+
+    #[test]
+    fn clone_stamp_leaves_out_what_is_not_there() {
+        let mut e = cloning();
+        e.doc.add_layer();
+        drag(&mut e, &[(0, 0)], false, CTRL);
+        e.doc.set_active(0);
+        let before = e.doc.active_image().clone();
+        // First transparent pixels, then ones outside the picture.
+        drag(&mut e, &[(4, 4), (0, 0)], false, PLAIN);
+        assert_eq!(e.doc.active_image(), &before);
+    }
+
+    #[test]
+    fn another_document_has_no_clone_source() {
+        let mut e = cloning();
+        e.set_document(Document::new(8, 8));
+        assert_eq!(e.clone_source(), None);
+        let mut e = with_line();
+        e.set_document(Document::new(8, 8));
+        assert!(e.handles().is_empty());
+        assert_eq!(count(&e, Rgba::WHITE), 64);
+    }
+
+    fn recoloring(pixels: &[(Point, Rgba)]) -> Editor {
+        let mut e = editor(Tool::Recolor);
+        e.secondary = Rgba::WHITE;
+        for (p, c) in pixels {
+            e.doc.active_image_mut().set(p.0, p.1, *c);
+        }
+        e
+    }
+
+    #[test]
+    fn recolor_replaces_the_secondary_color_with_the_primary() {
+        let gray = |v| Rgba::new(v, v, v, 255);
+        let see_through = Rgba::new(255, 255, 255, 100);
+        let mut e = recoloring(&[((1, 0), Rgba::BLACK), ((2, 0), gray(250)), ((3, 0), see_through)]);
+        drag(&mut e, &[(0, 0), (4, 0)], false, PLAIN);
+        let row: Vec<_> = (0..6).map(|x| at(&e, x, 0)).collect();
+        let expected = [RED, Rgba::BLACK, Rgba::new(250, 0, 0, 255), Rgba::new(255, 0, 0, 100), RED, Rgba::WHITE];
+        assert_eq!(row, expected);
+        // Over the same place again in one stroke changes nothing.
+        let before = e.doc.active_image().clone();
+        drag(&mut e, &[(0, 0), (4, 0), (0, 0)], false, PLAIN);
+        assert_eq!(e.doc.active_image(), &before);
+        drag(&mut e, &[(0, 0)], true, PLAIN);
+        assert_eq!(at(&e, 0, 0), Rgba::WHITE, "the right button does the opposite");
+    }
+
+    #[test]
+    fn recolor_tolerance() {
+        let gray = |v| Rgba::new(v, v, v, 255);
+        // 10% is 25 of 256.
+        let mut e = recoloring(&[((0, 0), gray(230)), ((1, 0), gray(229))]);
+        e.tolerance = 10;
+        drag(&mut e, &[(0, 0), (1, 0)], false, PLAIN);
+        assert_eq!((at(&e, 0, 0), at(&e, 1, 0)), (Rgba::new(230, 0, 0, 255), gray(229)));
+        // Never more than between the two colors: here 10.
+        let mut e = recoloring(&[((0, 0), gray(245)), ((1, 0), gray(244))]);
+        (e.tolerance, e.primary) = (100, gray(245));
+        drag(&mut e, &[(0, 0), (1, 0)], false, PLAIN);
+        assert_eq!((at(&e, 0, 0), at(&e, 1, 0)), (gray(235), gray(244)));
+    }
+
+    #[test]
+    fn recolor_has_soft_edges() {
+        let mut e = recoloring(&[]);
+        (e.antialias, e.width) = (true, 3);
+        drag(&mut e, &[(3, 3)], false, PLAIN);
+        assert_eq!((at(&e, 3, 3), at(&e, 2, 2)), (RED, Rgba::new(255, 106, 106, 255)));
+    }
+
+    #[test]
+    fn recolor_with_ctrl_picks_the_colors() {
+        let green = Rgba::new(0, 200, 0, 50);
+        let mut e = recoloring(&[((2, 2), green)]);
+        e.primary = HALF_RED;
+        drag(&mut e, &[(2, 2), (5, 5)], false, CTRL);
+        drag(&mut e, &[(2, 2)], true, CTRL);
+        drag(&mut e, &[(20, 2)], true, CTRL);
+        assert_eq!((e.primary, e.secondary), (Rgba { a: 128, ..green }, Rgba { a: 255, ..green }));
+        assert_eq!(e.doc.undo_steps(), 0);
     }
 }

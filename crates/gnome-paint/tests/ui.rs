@@ -760,6 +760,225 @@ fn pastes_into_a_new_layer_or_picture() {
     assert_eq!(pixel(&w, 2, 1), RED);
 }
 
+/// A window with a red line from (10, 10) to (40, 10) that still has handles.
+fn with_line() -> PaintWindow {
+    let w = window();
+    w.primary.set_rgba(&to_gdk(RED));
+    w.width.set_value(1.0);
+    select_tool(&w, Tool::Line);
+    stroke(&w, (10, 10), (40, 10), false);
+    assert_eq!(pixel(&w, 25, 10), RED);
+    w
+}
+
+fn a_line_is_bent_on_the_canvas() {
+    let w = with_line();
+    stroke(&w, (20, 10), (20, 40), false);
+    assert_eq!((pixel(&w, 20, 40), pixel(&w, 20, 10)), (RED, Rgba::WHITE));
+    // Escape takes it back, once.
+    let none = gdk::ModifierType::empty();
+    assert!(w.canvas_key(gdk::Key::Escape, none));
+    assert_eq!(pixel(&w, 20, 40), Rgba::WHITE);
+    assert!(!w.is_action_enabled("undo"));
+    assert!(!w.canvas_key(gdk::Key::Escape, none));
+}
+
+fn enter_finishes_a_line() {
+    let none = gdk::ModifierType::empty();
+    for key in [gdk::Key::Return, gdk::Key::KP_Enter] {
+        let w = with_line();
+        assert!(w.canvas_key(key, none));
+        assert!(w.editor().handles().is_empty());
+        assert_eq!(pixel(&w, 25, 10), RED);
+        assert!(!w.canvas_key(key, none));
+    }
+}
+
+fn handles_are_as_large_at_every_zoom() {
+    let w = with_line();
+    let over = |w: &PaintWindow, x, y| {
+        let p = at(w, x, y);
+        w.canvas_motion(p.0, p.1);
+        w.canvas.cursor().and_then(|c| c.name()).unwrap().to_string()
+    };
+    assert_eq!((over(&w, 10, 16), over(&w, 10, 30)), ("grab".into(), "crosshair".into()));
+    for _ in 0..3 {
+        act(&w, "win.zoom-in");
+    }
+    assert!(w.editor().handles().len() == 4, "zooming keeps the handles");
+    assert_eq!((over(&w, 10, 11), over(&w, 10, 16)), ("grab".into(), "crosshair".into()));
+}
+
+fn new_settings_change_the_line_with_handles() {
+    let w = with_line();
+    w.width.set_value(5.0);
+    assert_eq!(pixel(&w, 25, 12), RED);
+    act(&w, "win.swap-colors");
+    assert_eq!(pixel(&w, 25, 12), Rgba::WHITE);
+    assert_eq!(w.editor().doc.active_image().get(25, 12), Some(from_gdk(&w.primary.rgba())));
+}
+
+fn handles_are_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("red.png");
+    write_png(&path, &Image::new(30, 30, RED));
+    let w = window();
+    w.open(&path);
+    settle();
+    w.primary.set_rgba(&to_gdk(RED));
+    select_tool(&w, Tool::Line);
+    stroke(&w, (5, 15), (25, 15), false);
+    // The picture starts at (5, 5).
+    let mut s = render(&w, 40);
+    let mut row: Vec<u32> = (0..40).map(|x| surface_pixel(&mut s, x, 20)).collect();
+    assert_eq!((row[10], row[30]), (0xFFFF_FFFF, 0xFFFF_FFFF), "white inside");
+    assert!(row[5..10].iter().any(|p| p & 0xFF_FFFF < 0x80_0000), "a dark edge: {row:x?}");
+    act(&w, "win.undo");
+    let mut s = render(&w, 40);
+    row = (0..40).map(|x| surface_pixel(&mut s, x, 20)).collect();
+    assert!(row[5..35].iter().all(|p| *p == 0xFFFF_0000));
+}
+
+fn handles_are_drawn_in_their_place_at_every_zoom() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("red.png");
+    write_png(&path, &Image::new(30, 30, RED));
+    let w = window();
+    w.open(&path);
+    settle();
+    w.primary.set_rgba(&to_gdk(RED));
+    w.width.set_value(1.0);
+    select_tool(&w, Tool::Line);
+    stroke(&w, (5, 8), (25, 20), false);
+    for _ in 0..10 {
+        if w.status.label().ends_with(" 200%") {
+            break;
+        }
+        act(&w, "win.zoom-in");
+    }
+    assert!(w.status.label().ends_with(" 200%"));
+    // The picture covers (10, 10) to (70, 70).
+    let mut s = render(&w, 80);
+    let mut seen = Vec::new();
+    for y in 10..70 {
+        for x in 10..70 {
+            if surface_pixel(&mut s, x, y) != 0xFFFF_0000 {
+                seen.push((x, y));
+            }
+        }
+    }
+    let middle =
+        |of: fn(&(usize, usize)) -> usize| seen.iter().map(of).min().unwrap() + seen.iter().map(of).max().unwrap() + 1;
+    // Twice the middle between the two ends, (5.5, 8.5) and (25.5, 20.5).
+    assert_eq!((middle(|p| p.0), middle(|p| p.1)), (2 * (10 + 31), 2 * (10 + 29)));
+}
+
+fn shift_makes_squares_even_halfway() {
+    let w = window();
+    let (none, shift) = (gdk::ModifierType::empty(), gdk::ModifierType::SHIFT_MASK);
+    select_tool(&w, Tool::RectangleSelect);
+    let (a, b) = (at(&w, 10, 10), at(&w, 29, 19));
+    let offset = (b.0 - a.0, b.1 - a.1);
+    w.canvas_press(a.0, a.1, gdk::BUTTON_PRIMARY);
+    w.canvas_drag_with(a, offset, shift);
+    assert_eq!(selected_bounds(&w), Some((10, 10, 10, 10)));
+    // Letting go of the key, or pressing it, counts at once.
+    w.canvas_modifiers(none);
+    assert_eq!(selected_bounds(&w), Some((10, 10, 20, 10)));
+    w.canvas_modifiers(shift);
+    assert_eq!(selected_bounds(&w), Some((10, 10, 10, 10)));
+    w.canvas_release();
+    w.canvas_modifiers(none);
+    assert_eq!(selected_bounds(&w), Some((10, 10, 10, 10)), "the drag is over");
+    // A new press does not remember the last drag.
+    w.canvas_press(b.0, b.1, gdk::BUTTON_PRIMARY);
+    w.canvas_modifiers(shift);
+    w.canvas_release();
+    assert_eq!(selected_bounds(&w), None);
+}
+
+fn clone_stamp_on_the_canvas() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("red.png");
+    write_png(&path, &Image::new(30, 30, RED));
+    let w = window();
+    w.open(&path);
+    settle();
+    select_tool(&w, Tool::CloneStamp);
+    stroke(&w, (20, 20), (20, 20), false);
+    assert!(toasted(&w, "Ctrl+click first to choose where to copy from"));
+    assert!(!w.editor().doc.can_undo());
+    let p = at(&w, 8, 12);
+    w.canvas_press_with(p.0, p.1, gdk::BUTTON_PRIMARY, gdk::ModifierType::CONTROL_MASK);
+    w.canvas_release();
+    assert_eq!(w.editor().clone_source(), Some((8, 12)));
+    // The picture starts at (5, 5); a mark shows the source.
+    let mut s = render(&w, 40);
+    assert_eq!(surface_pixel(&mut s, 13, 17), 0xFFFF_FFFF);
+    assert_eq!(surface_pixel(&mut s, 25, 25), 0xFFFF_0000);
+    select_tool(&w, Tool::Brush);
+    let mut s = render(&w, 40);
+    assert_eq!(surface_pixel(&mut s, 13, 17), 0xFFFF_0000, "only with its own tool");
+    select_tool(&w, Tool::CloneStamp);
+    stroke(&w, (20, 20), (20, 20), false);
+    assert!(w.editor().doc.can_undo());
+}
+
+fn clone_stamp_with_a_source_says_nothing() {
+    let w = window();
+    select_tool(&w, Tool::CloneStamp);
+    let p = at(&w, 8, 12);
+    w.canvas_press_with(p.0, p.1, gdk::BUTTON_PRIMARY, gdk::ModifierType::CONTROL_MASK);
+    w.canvas_release();
+    stroke(&w, (20, 20), (20, 20), false);
+    settle();
+    assert!(!toasted(&w, "Ctrl+click first to choose where to copy from"));
+}
+
+fn recolor_picks_colors_with_ctrl() {
+    let w = window();
+    w.primary.set_rgba(&to_gdk(RED));
+    select_tool(&w, Tool::Recolor);
+    let p = at(&w, 8, 12);
+    w.canvas_press_with(p.0, p.1, gdk::BUTTON_PRIMARY, gdk::ModifierType::CONTROL_MASK);
+    w.canvas_release();
+    assert_eq!(from_gdk(&w.primary.rgba()), Rgba::WHITE);
+}
+
+fn gradient_options() {
+    let w = window();
+    let names = w.gradient.model().and_downcast::<gtk::StringList>().unwrap();
+    let names: Vec<String> = (0..names.n_items()).map(|i| names.string(i).unwrap().to_string()).collect();
+    assert_eq!(names, ["Linear", "Reflected", "Diamond", "Radial", "Conical"]);
+    w.primary.set_rgba(&to_gdk(RED));
+    w.secondary.set_rgba(&to_gdk(Rgba::BLACK));
+    for (tool, shown) in [(Tool::Brush, false), (Tool::Gradient, true)] {
+        select_tool(&w, tool);
+        settle();
+        assert_eq!((w.gradient.is_mapped(), w.gradient_alpha.is_mapped()), (shown, shown));
+    }
+    stroke(&w, (100, 100), (200, 100), false);
+    assert_eq!((pixel(&w, 0, 0), pixel(&w, 300, 300)), (RED, Rgba::BLACK));
+    w.gradient.set_selected(3);
+    assert_eq!((pixel(&w, 0, 0), pixel(&w, 100, 100)), (Rgba::BLACK, RED));
+    w.gradient_alpha.set_active(true);
+    assert_eq!((pixel(&w, 0, 0).a, pixel(&w, 100, 100)), (0, Rgba::WHITE));
+}
+
+fn opening_another_picture_drops_the_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("red.png");
+    write_png(&path, &Image::new(50, 50, RED));
+    let w = window();
+    select_tool(&w, Tool::Line);
+    stroke(&w, (10, 10), (40, 10), false);
+    w.open(&path);
+    select_tool(&w, Tool::Brush);
+    stroke(&w, (1, 1), (1, 1), false);
+    select_tool(&w, Tool::Line);
+    assert!(w.editor().handles().is_empty());
+}
+
 fn arrow_keys_move_with_the_move_tools() {
     let w = window();
     select_tool(&w, Tool::RectangleSelect);
@@ -1252,6 +1471,18 @@ fn main() {
         ("canvas_size_adds_room_around_the_picture", canvas_size_adds_room_around_the_picture),
         ("antialiasing_can_be_turned_off", antialiasing_can_be_turned_off),
         ("an_action_during_a_drag_ends_it", an_action_during_a_drag_ends_it),
+        ("a_line_is_bent_on_the_canvas", a_line_is_bent_on_the_canvas),
+        ("enter_finishes_a_line", enter_finishes_a_line),
+        ("handles_are_as_large_at_every_zoom", handles_are_as_large_at_every_zoom),
+        ("new_settings_change_the_line_with_handles", new_settings_change_the_line_with_handles),
+        ("handles_are_drawn", handles_are_drawn),
+        ("gradient_options", gradient_options),
+        ("opening_another_picture_drops_the_handles", opening_another_picture_drops_the_handles),
+        ("handles_are_drawn_in_their_place_at_every_zoom", handles_are_drawn_in_their_place_at_every_zoom),
+        ("shift_makes_squares_even_halfway", shift_makes_squares_even_halfway),
+        ("clone_stamp_on_the_canvas", clone_stamp_on_the_canvas),
+        ("clone_stamp_with_a_source_says_nothing", clone_stamp_with_a_source_says_nothing),
+        ("recolor_picks_colors_with_ctrl", recolor_picks_colors_with_ctrl),
         ("combine_modes_have_names", combine_modes_have_names),
         ("icon_buttons_have_an_icon_action_and_tooltip", icon_buttons_have_an_icon_action_and_tooltip),
         ("stage_points_map_to_the_canvas", stage_points_map_to_the_canvas),

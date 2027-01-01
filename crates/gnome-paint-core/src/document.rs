@@ -13,6 +13,8 @@ pub const HISTORY_LIMIT: usize = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layer {
+    /// Stays the same when the layer moves or changes.
+    id: u64,
     pub name: String,
     pub image: Image,
     pub visible: bool,
@@ -21,8 +23,8 @@ pub struct Layer {
 }
 
 impl Layer {
-    fn new(name: String, image: Image) -> Layer {
-        Layer { name, image, visible: true, opacity: 255, blend: BlendMode::Normal }
+    fn new(id: u64, name: String, image: Image) -> Layer {
+        Layer { id, name, image, visible: true, opacity: 255, blend: BlendMode::Normal }
     }
 }
 
@@ -80,6 +82,7 @@ struct Snapshot {
 #[derive(Debug)]
 pub struct Document {
     layers: Vec<Layer>,
+    last_layer_id: u64,
     active: usize,
     /// Never an empty one.
     selection: Option<Selection>,
@@ -90,6 +93,8 @@ pub struct Document {
     /// Identifies the current state; every change gets a new one.
     revision: u64,
     last_revision: u64,
+    /// Goes up with everything that a figure with handles must not survive.
+    changes: u64,
     saved_revision: u64,
     /// The layer whose opacity was the last change, so dragging a slider is
     /// one undo step.
@@ -107,7 +112,8 @@ impl Document {
     /// A picture opened from a file, with the image as its only layer.
     pub fn from_image(image: Image) -> Document {
         Document {
-            layers: vec![Layer::new("Background".into(), image)],
+            layers: vec![Layer::new(0, "Background".into(), image)],
+            last_layer_id: 0,
             active: 0,
             selection: None,
             lifted: None,
@@ -115,6 +121,7 @@ impl Document {
             redo: Vec::new(),
             revision: 0,
             last_revision: 0,
+            changes: 0,
             saved_revision: 0,
             adjusting_opacity: None,
             previewed: None,
@@ -143,6 +150,7 @@ impl Document {
             self.cancel_preview();
             if index != self.active {
                 self.lifted = None;
+                self.changes += 1;
             }
             self.active = index;
         }
@@ -184,6 +192,7 @@ impl Document {
         self.lifted = None;
         self.adjusting_opacity = None;
         self.last_revision += 1;
+        self.changes += 1;
         self.revision = self.last_revision;
     }
 
@@ -203,12 +212,18 @@ impl Document {
         self.selection = s.selection;
         self.lifted = s.lifted;
         self.revision = s.revision;
+        self.changes += 1;
         self.adjusting_opacity = None;
     }
 
     #[cfg(test)]
     pub(crate) fn undo_steps(&self) -> usize {
         self.undo.len()
+    }
+
+    /// A number that differs after every change, undo, save or other layer.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub fn can_undo(&self) -> bool {
@@ -242,9 +257,24 @@ impl Document {
 
     pub fn mark_saved(&mut self) {
         self.saved_revision = self.revision;
+        // Or the saved picture could still change without it showing.
+        self.changes += 1;
     }
 
     // Layers -----------------------------------------------------------------
+
+    fn new_layer_id(&mut self) -> u64 {
+        self.last_layer_id += 1;
+        self.last_layer_id
+    }
+
+    pub(crate) fn active_layer_id(&self) -> u64 {
+        self.layers[self.active].id
+    }
+
+    pub(crate) fn layer_by_id(&self, id: u64) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
 
     /// Adds a transparent layer above the active one and makes it active.
     pub fn add_layer(&mut self) {
@@ -252,7 +282,8 @@ impl Document {
         let name = format!("Layer {}", self.layers.len() + 1);
         let image = Image::new(self.width(), self.height(), Rgba::TRANSPARENT);
         self.active += 1;
-        self.layers.insert(self.active, Layer::new(name, image));
+        let id = self.new_layer_id();
+        self.layers.insert(self.active, Layer::new(id, name, image));
     }
 
     /// Deletes the active layer, unless it is the only one.
@@ -268,6 +299,7 @@ impl Document {
         self.checkpoint();
         let mut copy = self.layers[self.active].clone();
         copy.name = format!("{} copy", copy.name);
+        copy.id = self.new_layer_id();
         self.active += 1;
         self.layers.insert(self.active, copy);
     }
@@ -305,7 +337,7 @@ impl Document {
         if self.layers.len() > 1 {
             self.checkpoint();
             let image = self.composite();
-            self.layers = vec![Layer::new("Background".into(), image)];
+            self.layers = vec![Layer::new(self.new_layer_id(), "Background".into(), image)];
             self.active = 0;
         }
     }
@@ -540,6 +572,7 @@ impl Document {
     /// other change to the document ends the preview.
     pub fn preview(&mut self, f: impl Fn(Rgba) -> Rgba) {
         self.cancel_preview();
+        self.changes += 1;
         self.previewed = Some(self.active_image().clone());
         self.map_selected(f);
     }

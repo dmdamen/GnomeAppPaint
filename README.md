@@ -12,9 +12,15 @@ with GTK 4 and libadwaita.
   layer, a new layer or a new picture. Offers to expand the canvas.
 - **Moving:** selected pixels (Ctrl leaves a copy) or only the selection, by
   dragging or with the arrow keys (Ctrl: ten pixels).
-- **Tools:** brush, pencil, eraser, line, rectangle, ellipse (outline, fill or
-  both), all antialiased if you like, paint bucket with tolerance, colour picker. Left button paints with the
-  primary colour, right button with the secondary one.
+- **Tools:** brush, pencil, eraser, clone stamp (Ctrl+click sets the source),
+  recolor (Ctrl+click picks the colours), line, rectangle, rounded rectangle,
+  ellipse (outline, fill or both), antialiased if you like, paint bucket with
+  tolerance, gradient (five types, colours or transparency), colour picker.
+  Left button paints with the primary colour, right button with the secondary.
+- **Handles:** bend a new line into a curve (right button: Bézier), or change a
+  new gradient. Enter finishes it, Escape takes it back.
+- **Shift** while dragging makes squares and circles, and turns lines and
+  gradients in steps of 15°.
 - **Layers:** add, delete, duplicate, move up and down, merge down, flatten;
   per-layer visibility and opacity.
 - **Image:** resize (four qualities), canvas size, rotate 90° or 180°,
@@ -68,6 +74,7 @@ Work test-first: write the failing test, then the code.
 
 GPL-2.0-only. See [LICENSE](LICENSE).
 
-The blend modes, several adjustments, how selections combine and move, and how
-pictures are resized are translated from Paint.NET 3.36,
-which is under the MIT License: see [LICENSES/Paint.NET.txt](LICENSES/Paint.NET.txt).
+The blend modes, several adjustments, gradients, recoloring, how selections
+combine and move, and how pictures are resized are translated from Paint.NET
+3.36, which is under the MIT License: see
+[LICENSES/Paint.NET.txt](LICENSES/Paint.NET.txt).

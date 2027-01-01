@@ -15,5 +15,9 @@
     <file>icons/scalable/actions/gnome-paint-magic-wand-symbolic.svg</file>
     <file>icons/scalable/actions/gnome-paint-move-pixels-symbolic.svg</file>
     <file>icons/scalable/actions/gnome-paint-move-selection-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-rounded-rectangle-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-gradient-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-clone-stamp-symbolic.svg</file>
+    <file>icons/scalable/actions/gnome-paint-recolor-symbolic.svg</file>
   </gresource>
 </gresources>

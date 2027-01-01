@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use gnome_paint_core::raster::to_spot;
 use gnome_paint_core::{
-    BlendMode, CombineMode, Document, Editor, Image, Keys, Piece, Rgba, Selection, ShapeStyle, Tool, View, adjust,
+    BlendMode, CombineMode, Document, Editor, GradientKind, Image, Keys, Piece, Rgba, Selection, ShapeStyle, Tool,
+    View, adjust,
 };
 use gtk::{cairo, gdk, gio, glib};
 
@@ -23,6 +25,20 @@ const SHAPE_STYLES: [(ShapeStyle, &str); 3] = [
     (ShapeStyle::Filled, "Filled"),
     (ShapeStyle::OutlineAndFill, "Outline and Fill"),
 ];
+
+fn gradient_name(kind: GradientKind) -> &'static str {
+    match kind {
+        GradientKind::Linear => "Linear",
+        GradientKind::Reflected => "Reflected",
+        GradientKind::Diamond => "Diamond",
+        GradientKind::Radial => "Radial",
+        GradientKind::Conical => "Conical",
+    }
+}
+
+/// The radius of a handle as it is drawn, and as it can be pressed.
+const HANDLE_RADIUS: f64 = 4.5;
+const HANDLE_REACH: f64 = 8.0;
 
 fn combine_name(mode: CombineMode) -> &'static str {
     match mode {
@@ -66,10 +82,14 @@ fn tool_icon(tool: Tool) -> &'static str {
         Tool::Pencil => "gnome-paint-pencil-symbolic",
         Tool::Brush => "gnome-paint-brush-symbolic",
         Tool::Eraser => "gnome-paint-eraser-symbolic",
+        Tool::CloneStamp => "gnome-paint-clone-stamp-symbolic",
+        Tool::Recolor => "gnome-paint-recolor-symbolic",
         Tool::Line => "gnome-paint-line-symbolic",
         Tool::Rectangle => "gnome-paint-rectangle-symbolic",
+        Tool::RoundedRectangle => "gnome-paint-rounded-rectangle-symbolic",
         Tool::Ellipse => "gnome-paint-ellipse-symbolic",
         Tool::Fill => "gnome-paint-fill-symbolic",
+        Tool::Gradient => "gnome-paint-gradient-symbolic",
         Tool::Picker => "color-select-symbolic",
     }
 }
@@ -135,6 +155,9 @@ const DOCUMENT_ACTIONS: &[Action<Document>] = &[
 const VIEW_ACTIONS: &[Action<View>] =
     &[("zoom-in", View::zoom_in), ("zoom-out", View::zoom_out), ("zoom-reset", |v| *v = View::default())];
 
+/// A point on the canvas, or the way between two, in screen pixels.
+type CanvasPoint = (f64, f64);
+
 struct State {
     editor: Editor,
     view: View,
@@ -162,6 +185,10 @@ pub struct Inner {
     pub antialias: gtk::CheckButton,
     width_option: gtk::Box,
     shape_option: gtk::Box,
+    pub gradient: gtk::DropDown,
+    /// Whether gradients change the transparency instead of the colors.
+    pub gradient_alpha: gtk::CheckButton,
+    gradient_option: gtk::Box,
     tolerance_option: gtk::Box,
     pub tolerance: gtk::SpinButton,
     pub layers: gtk::ListBox,
@@ -177,6 +204,8 @@ pub struct Inner {
     /// The area around the canvas; strokes may start here.
     pub stage: adw::Bin,
     state: RefCell<State>,
+    /// Start and offset of the drag in progress, on the canvas.
+    last_drag: Cell<Option<(CanvasPoint, CanvasPoint)>>,
     /// Set while widgets are being updated from the document, so their
     /// change handlers do not write back.
     updating: Cell<bool>,
@@ -244,6 +273,11 @@ impl PaintWindow {
         let antialias = gtk::CheckButton::builder().label("Antialiasing").margin_end(12).build();
         options.append(&antialias);
         let shape_option = option("Style", shape_style.upcast_ref());
+        let gradient = gtk::DropDown::from_strings(&GradientKind::ALL.map(gradient_name));
+        let gradient_option = option("Type", gradient.upcast_ref());
+        let gradient_alpha = gtk::CheckButton::builder().label("Transparency").margin_end(12).build();
+        gradient_alpha.set_tooltip_text(Some("Fade the picture out instead of painting colors"));
+        options.append(&gradient_alpha);
         let tolerance_option = option("Tolerance %", tolerance.upcast_ref());
         let options_bar = gtk::ScrolledWindow::builder()
             .child(&options)
@@ -430,6 +464,9 @@ impl PaintWindow {
             antialias,
             width_option,
             shape_option,
+            gradient,
+            gradient_alpha,
+            gradient_option,
             tolerance_option,
             tolerance,
             layers,
@@ -441,6 +478,7 @@ impl PaintWindow {
             position,
             status,
             stage,
+            last_drag: Cell::new(None),
             state: RefCell::new(State { editor, view: View::default(), path: None }),
             updating: Cell::new(false),
         }));
@@ -564,6 +602,7 @@ impl PaintWindow {
         self.add_action("swap-colors", with.clone(), |this| {
             this.editor_mut().swap_colors();
             this.show_settings();
+            this.refresh_view();
         });
         self.add_action("new", with.clone(), |this| {
             this.confirm_discard(|this| this.replace(Document::new(NEW_SIZE.0, NEW_SIZE.1), None));
@@ -589,6 +628,10 @@ impl PaintWindow {
         }
         let read = with.clone();
         self.width.connect_value_changed(move |_| read(&|this| this.read_settings()));
+        let read = with.clone();
+        self.gradient.connect_selected_notify(move |_| read(&|this| this.read_settings()));
+        let read = with.clone();
+        self.gradient_alpha.connect_toggled(move |_| read(&|this| this.read_settings()));
         let read = with.clone();
         self.antialias.connect_toggled(move |_| read(&|this| this.read_settings()));
         let read = with.clone();
@@ -632,7 +675,7 @@ impl PaintWindow {
         let motion = with.clone();
         drag.connect_drag_update(move |g, dx, dy| {
             if let Some((x, y)) = g.start_point() {
-                motion(&|this| this.canvas_drag(this.stage_to_canvas(x, y), (dx, dy)));
+                motion(&|this| this.canvas_drag_with(this.stage_to_canvas(x, y), (dx, dy), g.current_event_state()));
             }
         });
         let release = with.clone();
@@ -649,6 +692,11 @@ impl PaintWindow {
         keys.connect_key_pressed(move |_, key, _, held| {
             let moved = w.upgrade().is_some_and(|inner| PaintWindow(inner).canvas_key(key, held));
             if moved { glib::Propagation::Stop } else { glib::Propagation::Proceed }
+        });
+        let modifiers = with.clone();
+        keys.connect_modifiers(move |_, held| {
+            modifiers(&|this| this.canvas_modifiers(held));
+            glib::Propagation::Proceed
         });
         self.canvas.add_controller(keys);
 
@@ -744,6 +792,8 @@ impl PaintWindow {
         self.width_option.set_visible(tool.uses_width());
         self.antialias.set_visible(tool.uses_antialias());
         self.shape_option.set_visible(tool.uses_shape_style());
+        self.gradient_option.set_visible(tool == Tool::Gradient);
+        self.gradient_alpha.set_visible(tool == Tool::Gradient);
         self.tolerance_option.set_visible(tool.uses_tolerance());
     }
 
@@ -760,6 +810,13 @@ impl PaintWindow {
         e.shape_style = SHAPE_STYLES[self.shape_style.selected() as usize % SHAPE_STYLES.len()].0;
         e.combine = CombineMode::ALL[self.combine.selected() as usize % CombineMode::ALL.len()];
         e.tolerance = self.tolerance.value_as_int() as u8;
+        e.gradient = GradientKind::ALL[self.gradient.selected() as usize % GradientKind::ALL.len()];
+        e.gradient_alpha = self.gradient_alpha.is_active();
+        let changed = e.update_figure();
+        drop(e);
+        if changed {
+            self.refresh_view();
+        }
     }
 
     /// Updates everything after the document changed.
@@ -936,9 +993,18 @@ impl PaintWindow {
         p.map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())))
     }
 
+    /// Handles are as large on the screen at every zoom.
+    fn update_handle_reach(&self) {
+        let mut s = self.state.borrow_mut();
+        s.editor.handle_reach = HANDLE_REACH / s.view.zoom;
+    }
+
     /// The pointer moved to canvas point (x, y).
     pub fn canvas_motion(&self, x: f64, y: f64) {
         let (x, y) = self.to_image(x, y);
+        self.update_handle_reach();
+        let cursor = if self.editor().handle_at((x, y)).is_some() { "grab" } else { "crosshair" };
+        self.canvas.set_cursor_from_name(Some(cursor));
         let inside = self.editor().doc.active_image().get(x, y).is_some();
         self.position.set_label(&if inside { format!("{x}, {y}") } else { String::new() });
     }
@@ -956,38 +1022,70 @@ impl PaintWindow {
             alt: held.contains(gdk::ModifierType::ALT_MASK),
         };
         self.canvas.grab_focus();
+        self.update_handle_reach();
         let p = self.to_image(x, y);
-        let picked = {
+        let (tool, no_source) = {
             let mut e = self.editor_mut();
             e.press_with(p, button == gdk::BUTTON_SECONDARY, keys);
-            e.tool == Tool::Picker
+            (e.tool, e.clone_source().is_none())
         };
-        if picked {
-            self.show_settings();
+        match tool {
+            // These pick colors.
+            Tool::Picker | Tool::Recolor => self.show_settings(),
+            Tool::CloneStamp if no_source => self.toast("Ctrl+click first to choose where to copy from"),
+            _ => {}
         }
         self.canvas.queue_draw();
     }
 
     /// The pointer moved `offset` away from where the drag started.
     pub fn canvas_drag(&self, start: (f64, f64), offset: (f64, f64)) {
+        self.canvas_drag_with(start, offset, gdk::ModifierType::empty());
+    }
+
+    /// The same, with `held` modifier keys: Shift makes squares and straight
+    /// angles.
+    pub fn canvas_drag_with(&self, start: (f64, f64), offset: (f64, f64), held: gdk::ModifierType) {
+        self.last_drag.set(Some((start, offset)));
         let p = self.to_image(start.0 + offset.0, start.1 + offset.1);
-        self.editor_mut().drag(p);
+        self.editor_mut().drag_with(p, held.contains(gdk::ModifierType::SHIFT_MASK));
         self.canvas.queue_draw();
     }
 
+    /// Other modifier keys are `held` from now on, maybe during a drag.
+    pub fn canvas_modifiers(&self, held: gdk::ModifierType) {
+        if let Some((start, offset)) = self.last_drag.get() {
+            self.canvas_drag_with(start, offset, held);
+        }
+    }
+
     pub fn canvas_release(&self) {
+        self.last_drag.set(None);
         self.editor_mut().release();
         self.refresh_view();
     }
 
     /// A key pressed on the canvas. The arrows move what is selected with the
-    /// move tools: one pixel, or ten with Ctrl. Returns whether it was used.
+    /// move tools: one pixel, or ten with Ctrl. Enter finishes a line or
+    /// gradient that has handles and Escape takes it back. Returns whether the
+    /// key was used.
     pub fn canvas_key(&self, key: gdk::Key, held: gdk::ModifierType) -> bool {
         let (dx, dy) = match key {
             gdk::Key::Left => (-1, 0),
             gdk::Key::Right => (1, 0),
             gdk::Key::Up => (0, -1),
             gdk::Key::Down => (0, 1),
+            gdk::Key::Escape => {
+                let used = self.editor_mut().cancel_figure();
+                self.refresh();
+                return used;
+            }
+            gdk::Key::Return | gdk::Key::KP_Enter => {
+                let used = !self.editor().handles().is_empty();
+                self.editor_mut().finish_figure();
+                self.canvas.queue_draw();
+                return used;
+            }
             _ => return false,
         };
         let step = if held.contains(gdk::ModifierType::CONTROL_MASK) { 10 } else { 1 };
@@ -1085,6 +1183,10 @@ impl PaintWindow {
         if let Some(selection) = s.editor.doc.selection() {
             let _ = paint_outline(cr, selection, (ox, oy), (cw, ch), s.view.zoom);
         }
+        let source = s.editor.clone_source().filter(|_| s.editor.tool == Tool::CloneStamp).map(to_spot);
+        for (x, y) in s.editor.handles().iter().copied().chain(source) {
+            let _ = paint_handle(cr, (ox + (x + 0.5) * s.view.zoom, oy + (y + 0.5) * s.view.zoom));
+        }
     }
 
     // Files ---------------------------------------------------------------------
@@ -1092,7 +1194,7 @@ impl PaintWindow {
     fn replace(&self, doc: Document, path: Option<PathBuf>) {
         {
             let mut s = self.state.borrow_mut();
-            s.editor.doc = doc;
+            s.editor.set_document(doc);
             s.path = path;
         }
         self.refresh();
@@ -1303,6 +1405,17 @@ fn main_menu() -> gio::Menu {
     );
     menu.append_section(None, &section(&[("Actual _Size", "win.zoom-reset")]));
     menu
+}
+
+/// Draws a handle: white with a dark edge, to show on any picture.
+fn paint_handle(cr: &cairo::Context, (x, y): (f64, f64)) -> Result<(), cairo::Error> {
+    cr.new_path();
+    cr.arc(x, y, HANDLE_RADIUS, 0.0, std::f64::consts::TAU);
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    cr.fill_preserve()?;
+    cr.set_source_rgb(0.0, 0.0, 0.0);
+    cr.set_line_width(1.5);
+    cr.stroke()
 }
 
 /// Draws the edge of the selection in black and white stripes, which show on

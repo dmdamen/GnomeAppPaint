@@ -6,6 +6,12 @@ use crate::image::Image;
 use crate::selection::Selection;
 
 pub type Point = (i32, i32);
+/// A place between pixels; whole numbers are the middle of one.
+pub type Spot = (f64, f64);
+
+pub fn to_spot(p: Point) -> Spot {
+    (f64::from(p.0), f64::from(p.1))
+}
 
 /// The pixels from `from` to `to`, both included (Bresenham).
 pub fn line(from: Point, to: Point) -> Vec<Point> {
@@ -61,21 +67,23 @@ fn reach(width: i32) -> i32 {
 
 /// The pixels of a picture of size `within` that a line with round ends
 /// covers, `width` pixels thick, and how much of each (255 is all of it).
-pub fn smooth_line(from: Point, to: Point, width: u32, within: (u32, u32)) -> Vec<(Point, u8)> {
+pub fn smooth_segment(from: Spot, to: Spot, width: u32, within: (u32, u32)) -> Vec<(Point, u8)> {
     let w = width.max(1) as i32;
     // An even width fits whole pixels when it lies between two of them.
     let shift = if w % 2 == 0 { 0.5 } else { 0.0 };
-    let start = (f64::from(from.0) + shift, f64::from(from.1) + shift);
-    let along = (f64::from(to.0 - from.0), f64::from(to.1 - from.1));
+    let start = (from.0 + shift, from.1 + shift);
+    let along = (to.0 - from.0, to.1 - from.1);
     let length2 = along.0 * along.0 + along.1 * along.1;
     let reach = reach(w);
-    let span = |a: i32, b: i32, size: u32| (a.min(b) - reach).max(0)..=(a.max(b) + reach).min(size as i32 - 1);
+    let span = |a: f64, b: f64, size: u32| {
+        (a.min(b).floor() as i32 - reach).max(0)..=(a.max(b).ceil() as i32 + reach).min(size as i32 - 1)
+    };
     let mut points = Vec::new();
     for y in span(from.1, to.1, within.1) {
         for x in span(from.0, to.0, within.0) {
             let (px, py) = (f64::from(x) - start.0, f64::from(y) - start.1);
             // How far along the line its nearest point is; 0 for a dot.
-            let t = ((px * along.0 + py * along.1) / length2.max(1.0)).clamp(0.0, 1.0);
+            let t = if length2 == 0.0 { 0.0 } else { ((px * along.0 + py * along.1) / length2).clamp(0.0, 1.0) };
             let distance = (px - t * along.0).hypot(py - t * along.1);
             let covered = share((f64::from(w) + 1.0) / 2.0 - distance);
             if covered > 0 {
@@ -86,18 +94,35 @@ pub fn smooth_line(from: Point, to: Point, width: u32, within: (u32, u32)) -> Ve
     points
 }
 
-/// The pixels of the ellipse in the box spanned by corners `a` and `b`, and
-/// how much of each its outline (`width` thick) and its inside cover.
-pub fn smooth_ellipse(a: Point, b: Point, width: u32) -> Vec<(Point, u8, u8)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Rectangle,
+    RoundedRectangle,
+    Ellipse,
+}
+
+/// The radius of rounded corners, as in Paint.NET.
+const CORNER: f64 = 10.0;
+
+/// The pixels of `shape` in the box spanned by corners `a` and `b`, and how
+/// much of each its outline (`width` thick) and its inside cover.
+pub fn smooth_shape(shape: Shape, a: Point, b: Point, width: u32) -> Vec<(Point, u8, u8)> {
     let (x0, x1, y0, y1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
     let (rx, ry) = (f64::from(x1 - x0 + 1) / 2.0, f64::from(y1 - y0 + 1) / 2.0);
-    let inset = f64::from(width.max(1));
     let mut points = Vec::new();
     for y in y0..=y1 {
         for x in x0..=x1 {
             let p = (f64::from(x - x0) + 0.5 - rx, f64::from(y - y0) + 0.5 - ry);
-            let all = ellipse_share(p, (rx, ry));
-            let inside = ellipse_share(p, (rx - inset, ry - inset));
+            let covered = |inset: f64| {
+                let radii = (rx - inset, ry - inset);
+                match shape {
+                    _ if radii.0 <= 0.0 || radii.1 <= 0.0 => 0,
+                    Shape::Ellipse => ellipse_share(p, radii),
+                    Shape::Rectangle => share(0.5 - box_distance(p, radii, 0.0)),
+                    Shape::RoundedRectangle => share(0.5 - box_distance(p, radii, CORNER - inset)),
+                }
+            };
+            let (all, inside) = (covered(0.0), covered(f64::from(width.max(1))));
             if all > 0 {
                 points.push(((x, y), all - inside, inside));
             }
@@ -109,19 +134,18 @@ pub fn smooth_ellipse(a: Point, b: Point, width: u32) -> Vec<(Point, u8, u8)> {
 /// How much of the pixel with its middle at `p` lies in the ellipse around
 /// (0, 0) with these radii.
 fn ellipse_share(p: (f64, f64), (rx, ry): (f64, f64)) -> u8 {
-    if rx <= 0.0 || ry <= 0.0 {
-        return 0;
-    }
     // 1 on the edge; divided by its slope, this is nearly the distance.
     let at = (p.0 / rx).hypot(p.1 / ry);
     let slope = (p.0 / (rx * rx)).hypot(p.1 / (ry * ry));
     if slope == 0.0 { 255 } else { share(0.5 - at * (at - 1.0) / slope) }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shape {
-    Rectangle,
-    Ellipse,
+/// How far `p` lies outside (or, below 0, inside) the box around (0, 0) that
+/// reaches `rx` and `ry` to each side, with corners of radius `corner`.
+fn box_distance(p: (f64, f64), (rx, ry): (f64, f64), corner: f64) -> f64 {
+    let corner = corner.min(rx).min(ry).max(0.0);
+    let (x, y) = (p.0.abs() - rx + corner, p.1.abs() - ry + corner);
+    x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - corner
 }
 
 /// The pixels of `shape` drawn in the box spanned by corners `a` and `b`,
@@ -154,6 +178,7 @@ fn contains(shape: Shape, (x0, y0, x1, y1): (i32, i32, i32, i32), inset: i32, x:
     match shape {
         // Whole pixels: at least `inset` away from every edge of the box.
         Shape::Rectangle => x - x0 >= inset && x1 - x >= inset && y - y0 >= inset && y1 - y >= inset,
+        Shape::RoundedRectangle => box_distance((dx, dy), (rx, ry), CORNER - f64::from(inset)) <= 0.0,
         Shape::Ellipse => (dx / rx).powi(2) + (dy / ry).powi(2) <= 1.0,
     }
 }
@@ -209,6 +234,10 @@ pub fn flood(image: &Image, start: Point, tolerance: u8, within: Option<&Selecti
 mod tests {
     use super::*;
     use crate::color::Rgba;
+
+    fn smooth_line(from: Point, to: Point, width: u32, within: (u32, u32)) -> Vec<(Point, u8)> {
+        smooth_segment(to_spot(from), to_spot(to), width, within)
+    }
 
     #[test]
     fn line_includes_both_ends() {
@@ -403,7 +432,7 @@ mod tests {
 
     #[test]
     fn smooth_circle() {
-        let circle = smooth_ellipse((6, 6), (0, 0), 1);
+        let circle = smooth_shape(Shape::Ellipse, (6, 6), (0, 0), 1);
         let at = |x, y| circle.iter().find(|(p, ..)| *p == (x, y)).map(|(_, o, i)| (*o, *i));
         assert_eq!(at(3, 3), Some((0, 255)));
         assert_eq!(
@@ -414,13 +443,13 @@ mod tests {
         assert_eq!((at(1, 0), at(6, 5)), (Some((101, 0)), Some((101, 0))));
         assert_eq!((at(1, 1), at(5, 5)), (Some((211, 44)), Some((211, 44))));
         // The same one elsewhere.
-        let moved = smooth_ellipse((10, 20), (16, 26), 1);
+        let moved = smooth_shape(Shape::Ellipse, (10, 20), (16, 26), 1);
         assert_eq!(moved, circle.iter().map(|((x, y), o, i)| ((x + 10, y + 20), *o, *i)).collect::<Vec<_>>());
     }
 
     #[test]
     fn smooth_ellipse_in_a_wide_box() {
-        let ellipse = smooth_ellipse((0, 0), (8, 2), 1);
+        let ellipse = smooth_shape(Shape::Ellipse, (0, 0), (8, 2), 1);
         let at = |x, y| ellipse.iter().find(|(p, ..)| *p == (x, y)).map(|(_, o, i)| (*o, *i));
         assert_eq!((at(4, 1), at(0, 1), at(4, 0)), (Some((0, 255)), Some((255, 0)), Some((255, 0))));
         assert_eq!(at(0, 0), Some((63, 0)));
@@ -428,10 +457,61 @@ mod tests {
 
     #[test]
     fn smooth_ellipse_thinner_than_its_outline_is_all_outline() {
-        assert_eq!(smooth_ellipse((2, 2), (2, 2), 1), [((2, 2), 255, 0)]);
+        assert_eq!(smooth_shape(Shape::Ellipse, (2, 2), (2, 2), 1), [((2, 2), 255, 0)]);
         for (to, width) in [((4, 4), 9), ((8, 1), 1), ((1, 8), 1), ((8, 1), 3), ((1, 8), 3)] {
-            let ellipse = smooth_ellipse((0, 0), to, width);
+            let ellipse = smooth_shape(Shape::Ellipse, (0, 0), to, width);
             assert!(!ellipse.is_empty() && ellipse.iter().all(|(_, _, inside)| *inside == 0), "{to:?}");
         }
+    }
+
+    #[test]
+    fn smooth_segments_may_be_shorter_than_a_pixel() {
+        let line = smooth_segment((1.25, 1.0), (1.75, 1.0), 1, (4, 3));
+        assert_eq!(line, [((1, 1), 191), ((2, 1), 191)]);
+    }
+
+    #[test]
+    fn rounded_rectangle_has_round_corners_of_ten_pixels() {
+        let (outline, inside) = shape(Shape::RoundedRectangle, (29, 39), (0, 0), 1);
+        for p in [(10, 0), (19, 0), (0, 10), (29, 29), (3, 3), (26, 36)] {
+            assert!(outline.contains(&p), "{p:?}");
+        }
+        for p in [(2, 2), (27, 2), (2, 37), (27, 37), (0, 0)] {
+            assert!(!outline.contains(&p) && !inside.contains(&p), "{p:?}");
+        }
+        assert!(inside.contains(&(1, 15)) && inside.contains(&(15, 1)) && inside.contains(&(15, 20)));
+    }
+
+    #[test]
+    fn smooth_rounded_rectangle() {
+        let all = smooth_shape(Shape::RoundedRectangle, (0, 0), (29, 39), 1);
+        let at = |x, y| all.iter().find(|(p, ..)| *p == (x, y)).map(|(_, o, i)| (*o, *i));
+        assert_eq!((at(15, 0), at(15, 1), at(0, 20)), (Some((255, 0)), Some((0, 255)), Some((255, 0))));
+        assert_eq!((at(3, 3), at(26, 36), at(2, 2)), (Some((177, 78)), Some((177, 78)), None));
+    }
+
+    #[test]
+    fn a_low_rounded_rectangle_ends_in_half_circles() {
+        for (to, side, corner) in [((40, 8), (0, 4), (0, 0)), ((8, 40), (4, 0), (0, 0))] {
+            let all = smooth_shape(Shape::RoundedRectangle, (0, 0), to, 1);
+            assert!(all.contains(&(side, 255, 0)), "{to:?}");
+            assert!(!all.iter().any(|(p, ..)| *p == corner), "{to:?}");
+        }
+    }
+
+    #[test]
+    fn a_smooth_rectangle_is_the_hard_one() {
+        for width in [1, 3, 20] {
+            let (outline, inside) = shape(Shape::Rectangle, (2, 3), (14, 12), width);
+            let smooth = smooth_shape(Shape::Rectangle, (2, 3), (14, 12), width);
+            let split = |o, i| smooth.iter().filter(|s| (s.1, s.2) == (o, i)).map(|s| s.0).collect::<Vec<_>>();
+            assert_eq!((split(255, 0), split(0, 255)), (outline, inside));
+        }
+    }
+
+    #[test]
+    fn a_thick_rounded_outline_has_tighter_corners_inside() {
+        let (outline, inside) = shape(Shape::RoundedRectangle, (0, 0), (29, 39), 5);
+        assert!(inside.contains(&(7, 7)) && outline.contains(&(5, 5)));
     }
 }
