@@ -1,5 +1,6 @@
 //! A picture: a stack of layers with undo history.
 
+use crate::blend::BlendMode;
 use crate::color::Rgba;
 use crate::image::Image;
 
@@ -12,11 +13,12 @@ pub struct Layer {
     pub image: Image,
     pub visible: bool,
     pub opacity: u8,
+    pub blend: BlendMode,
 }
 
 impl Layer {
     fn new(name: String, image: Image) -> Layer {
-        Layer { name, image, visible: true, opacity: 255 }
+        Layer { name, image, visible: true, opacity: 255, blend: BlendMode::Normal }
     }
 }
 
@@ -42,6 +44,8 @@ pub struct Document {
     /// The layer whose opacity was the last change, so dragging a slider is
     /// one undo step.
     adjusting_opacity: Option<usize>,
+    /// The active layer's real image while it shows a preview.
+    previewed: Option<Image>,
 }
 
 impl Document {
@@ -61,6 +65,7 @@ impl Document {
             last_revision: 0,
             saved_revision: 0,
             adjusting_opacity: None,
+            previewed: None,
         }
     }
 
@@ -83,6 +88,7 @@ impl Document {
     /// Chooses the layer the tools paint on (not an undo step).
     pub fn set_active(&mut self, index: usize) {
         if index < self.layers.len() {
+            self.cancel_preview();
             self.active = index;
         }
     }
@@ -109,6 +115,7 @@ impl Document {
 
     /// Records the current state as an undo step, before a change.
     pub(crate) fn checkpoint(&mut self) {
+        self.cancel_preview();
         self.undo.push(self.snapshot());
         if self.undo.len() > HISTORY_LIMIT {
             self.undo.remove(0);
@@ -144,6 +151,7 @@ impl Document {
     }
 
     pub fn undo(&mut self) {
+        self.cancel_preview();
         if let Some(s) = self.undo.pop() {
             self.redo.push(self.snapshot());
             self.restore(s);
@@ -151,6 +159,7 @@ impl Document {
     }
 
     pub fn redo(&mut self) {
+        self.cancel_preview();
         if let Some(s) = self.redo.pop() {
             self.undo.push(self.snapshot());
             self.restore(s);
@@ -251,6 +260,13 @@ impl Document {
         self.layers[index].opacity = opacity;
     }
 
+    pub fn set_layer_blend(&mut self, index: usize, blend: BlendMode) {
+        if self.layers.get(index).is_some_and(|l| l.blend != blend) {
+            self.checkpoint();
+            self.layers[index].blend = blend;
+        }
+    }
+
     // Image and adjustments ----------------------------------------------------
 
     /// Applies `f` to every layer as one undo step (flips and rotations).
@@ -262,15 +278,29 @@ impl Document {
     }
 
     /// Applies `f` to every pixel of the active layer as one undo step.
-    pub fn adjust(&mut self, f: fn(Rgba) -> Rgba) {
+    pub fn adjust(&mut self, f: impl Fn(Rgba) -> Rgba) {
         self.checkpoint();
         self.active_image_mut().map(f);
+    }
+
+    /// Shows what [`Document::adjust`] would do, without an undo step. Any
+    /// other change to the document ends the preview.
+    pub fn preview(&mut self, f: impl Fn(Rgba) -> Rgba) {
+        self.cancel_preview();
+        self.previewed = Some(self.active_image().clone());
+        self.active_image_mut().map(f);
+    }
+
+    pub fn cancel_preview(&mut self) {
+        if let Some(image) = self.previewed.take() {
+            *self.active_image_mut() = image;
+        }
     }
 }
 
 fn blend_onto(below: &mut Image, layer: &Layer) {
     for (d, s) in below.pixels_mut().iter_mut().zip(layer.image.pixels()) {
-        *d = s.with_opacity(layer.opacity).over(*d);
+        *d = layer.blend.blend(*d, s.with_opacity(layer.opacity));
     }
 }
 
@@ -528,5 +558,93 @@ mod tests {
         assert_eq!(doc.layers()[1].image.get(0, 0), Some(Rgba::TRANSPARENT));
         doc.undo();
         assert_eq!(doc.layers()[0].image.get(0, 0), Some(Rgba::WHITE));
+    }
+
+    fn first_pixel(doc: &Document) -> Rgba {
+        doc.composite().get(0, 0).unwrap()
+    }
+
+    fn gray(v: u8) -> Rgba {
+        Rgba::new(v, v, v, 255)
+    }
+
+    /// Grey 200 with a layer of grey 100 on top.
+    fn two_grays() -> Document {
+        let mut doc = Document::from_image(Image::new(2, 1, gray(200)));
+        doc.add_layer();
+        doc.active_image_mut().map(|_| gray(100));
+        doc
+    }
+
+    #[test]
+    fn layers_combine_in_their_blend_mode() {
+        let mut doc = two_grays();
+        doc.set_layer_blend(1, BlendMode::Multiply);
+        assert_eq!(first_pixel(&doc), gray(78));
+        doc.undo();
+        assert_eq!(first_pixel(&doc), gray(100));
+        doc.redo();
+        doc.merge_layer_down();
+        assert_eq!(first_pixel(&doc), gray(78));
+    }
+
+    #[test]
+    fn blend_mode_respects_layer_opacity() {
+        let mut doc = two_grays();
+        doc.set_layer_blend(1, BlendMode::Multiply);
+        doc.set_layer_opacity(1, 0);
+        assert_eq!(first_pixel(&doc), gray(200));
+    }
+
+    #[test]
+    fn unchanged_or_missing_layer_blend_is_not_a_step() {
+        let mut doc = two_grays();
+        let steps = doc.undo_steps();
+        doc.set_layer_blend(1, BlendMode::Normal);
+        doc.set_layer_blend(2, BlendMode::Xor);
+        assert_eq!(doc.undo_steps(), steps);
+    }
+
+    #[test]
+    fn previews_start_from_the_original_and_are_no_step() {
+        let mut doc = Document::from_image(Image::new(2, 1, gray(200)));
+        let halve = |c: Rgba| gray(c.r / 2);
+        doc.preview(halve);
+        doc.preview(halve);
+        assert_eq!(first_pixel(&doc), gray(100));
+        assert!(!doc.can_undo() && !doc.is_dirty());
+        doc.cancel_preview();
+        assert_eq!(first_pixel(&doc), gray(200));
+    }
+
+    #[test]
+    fn adjusting_replaces_the_preview() {
+        let mut doc = Document::from_image(Image::new(2, 1, gray(200)));
+        doc.preview(Rgba::inverted);
+        doc.adjust(|c| gray(c.r / 2));
+        assert_eq!(first_pixel(&doc), gray(100));
+        doc.cancel_preview();
+        assert_eq!(first_pixel(&doc), gray(100));
+        doc.undo();
+        assert_eq!(first_pixel(&doc), gray(200));
+    }
+
+    #[test]
+    fn other_changes_end_the_preview() {
+        let mut doc = two_grays();
+        doc.preview(Rgba::inverted);
+        doc.set_active(0);
+        assert_eq!(first_pixel(&doc), gray(100));
+
+        doc.set_active(1);
+        doc.adjust(|_| gray(50));
+        doc.preview(Rgba::inverted);
+        doc.undo();
+        assert_eq!(first_pixel(&doc), gray(100));
+        doc.preview(Rgba::inverted);
+        doc.redo();
+        assert_eq!(first_pixel(&doc), gray(50));
+        doc.undo();
+        assert_eq!(first_pixel(&doc), gray(100));
     }
 }

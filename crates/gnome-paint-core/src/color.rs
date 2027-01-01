@@ -66,7 +66,7 @@ impl Rgba {
 }
 
 /// `value * factor / 255`, rounded.
-fn scale(value: u8, factor: u8) -> u8 {
+pub(crate) fn scale(value: u8, factor: u8) -> u8 {
     ((u32::from(value) * u32::from(factor) + 127) / 255) as u8
 }
 

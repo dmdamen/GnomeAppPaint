@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gnome_paint_core::{Document, Editor, Image, Rgba, ShapeStyle, Tool, View};
+use gnome_paint_core::{BlendMode, Document, Editor, Image, Rgba, ShapeStyle, Tool, View, adjust};
 use gtk::{cairo, gdk, gio, glib};
 
+use crate::adjustments::ADJUSTMENTS;
 use crate::file;
 
 /// Size of a new picture.
@@ -19,6 +20,25 @@ const SHAPE_STYLES: [(ShapeStyle, &str); 3] = [
     (ShapeStyle::Filled, "Filled"),
     (ShapeStyle::OutlineAndFill, "Outline and Fill"),
 ];
+
+fn blend_name(mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Normal => "Normal",
+        BlendMode::Multiply => "Multiply",
+        BlendMode::Additive => "Additive",
+        BlendMode::ColorBurn => "Color Burn",
+        BlendMode::ColorDodge => "Color Dodge",
+        BlendMode::Reflect => "Reflect",
+        BlendMode::Glow => "Glow",
+        BlendMode::Overlay => "Overlay",
+        BlendMode::Difference => "Difference",
+        BlendMode::Negation => "Negation",
+        BlendMode::Lighten => "Lighten",
+        BlendMode::Darken => "Darken",
+        BlendMode::Screen => "Screen",
+        BlendMode::Xor => "Xor",
+    }
+}
 
 /// Actions that only change the document.
 /// A menu action: its name and what it does.
@@ -33,6 +53,8 @@ const DOCUMENT_ACTIONS: &[Action<Document>] = &[
     ("rotate-counter-clockwise", |d| d.transform(Image::rotate_counter_clockwise)),
     ("invert", |d| d.adjust(Rgba::inverted)),
     ("black-and-white", |d| d.adjust(Rgba::gray)),
+    ("sepia", |d| d.adjust(adjust::sepia())),
+    ("auto-level", |d| d.adjust(adjust::auto_level(d.active_image()))),
     ("layer-add", Document::add_layer),
     ("layer-delete", Document::delete_layer),
     ("layer-duplicate", Document::duplicate_layer),
@@ -66,6 +88,7 @@ pub struct Inner {
     pub tolerance: gtk::SpinButton,
     pub layers: gtk::ListBox,
     pub opacity: gtk::Scale,
+    pub blend: gtk::DropDown,
     pub status: gtk::Label,
     state: RefCell<State>,
     /// Set while widgets are being updated from the document, so their
@@ -157,6 +180,8 @@ impl PaintWindow {
         opacity.set_digits(0);
         opacity.set_draw_value(true);
         opacity.set_tooltip_text(Some("Layer opacity"));
+        let blend = gtk::DropDown::from_strings(&BlendMode::ALL.map(blend_name));
+        blend.set_tooltip_text(Some("Layer blend mode"));
         let layer_buttons = gtk::Box::builder().spacing(2).css_classes(["linked"]).build();
         for (icon, action, tip) in [
             ("list-add-symbolic", "win.layer-add", "Add New Layer"),
@@ -176,6 +201,7 @@ impl PaintWindow {
             .build();
         layer_panel.append(&gtk::Label::builder().label("Layers").css_classes(["heading"]).xalign(0.0).build());
         layer_panel.append(&gtk::ScrolledWindow::builder().child(&layers).vexpand(true).build());
+        layer_panel.append(&blend);
         layer_panel.append(&opacity);
         layer_panel.append(&layer_buttons);
 
@@ -213,6 +239,7 @@ impl PaintWindow {
             tolerance,
             layers,
             opacity,
+            blend,
             status,
             state: RefCell::new(State { editor, view: View::default(), path: None }),
             updating: Cell::new(false),
@@ -249,6 +276,31 @@ impl PaintWindow {
             self.add_action(name, with.clone(), move |this| {
                 f(&mut this.state.borrow_mut().view);
                 this.refresh_view();
+            });
+        }
+        for adjustment in ADJUSTMENTS {
+            self.add_action(adjustment.action, with.clone(), move |this| {
+                let (shown, chosen) = (this.weak(), this.weak());
+                adjustment.ask(
+                    &this.window,
+                    move |f| {
+                        if let Some(inner) = shown.upgrade() {
+                            let this = PaintWindow(inner);
+                            this.editor_mut().doc.preview(f);
+                            this.refresh_view();
+                        }
+                    },
+                    move |f| {
+                        if let Some(inner) = chosen.upgrade() {
+                            let this = PaintWindow(inner);
+                            match f {
+                                Some(f) => this.editor_mut().doc.adjust(f),
+                                None => this.editor_mut().doc.cancel_preview(),
+                            }
+                            this.refresh_view();
+                        }
+                    },
+                );
             });
         }
         self.add_action("swap-colors", with.clone(), |this| {
@@ -292,6 +344,12 @@ impl PaintWindow {
         self.opacity.connect_value_changed(move |scale| {
             let value = scale.value();
             set(&|this| this.set_opacity(value));
+        });
+
+        let set = with.clone();
+        self.blend.connect_selected_notify(move |blend| {
+            let selected = blend.selected();
+            set(&|this| this.set_blend(selected));
         });
 
         let draw = with.clone();
@@ -433,7 +491,7 @@ impl PaintWindow {
     }
 
     fn refresh_view(&self) {
-        let (size, title, status, opacity, can) = {
+        let (size, title, status, opacity, blend, can) = {
             let s = self.state.borrow();
             let doc = &s.editor.doc;
             let size = (doc.width(), doc.height());
@@ -447,9 +505,11 @@ impl PaintWindow {
                 ("layer-up", doc.active() + 1 < layers),
                 ("flatten", layers > 1),
             ];
-            let opacity = f64::from(doc.layers()[doc.active()].opacity) * 100.0 / 255.0;
+            let layer = &doc.layers()[doc.active()];
+            let opacity = f64::from(layer.opacity) * 100.0 / 255.0;
+            let blend = BlendMode::ALL.iter().position(|m| *m == layer.blend).unwrap_or(0);
             let title = file::title(s.path.as_deref(), doc.is_dirty());
-            (s.view.content_size(size), title, s.view.status(size), opacity.round(), can)
+            (s.view.content_size(size), title, s.view.status(size), opacity.round(), blend, can)
         };
         for (name, enabled) in can {
             self.set_action_enabled(name, enabled);
@@ -459,7 +519,10 @@ impl PaintWindow {
         self.status.set_label(&status);
         self.canvas.set_content_width(size.0);
         self.canvas.set_content_height(size.1);
-        self.updating(|| self.opacity.set_value(opacity));
+        self.updating(|| {
+            self.opacity.set_value(opacity);
+            self.blend.set_selected(blend as u32);
+        });
         self.canvas.queue_draw();
     }
 
@@ -491,6 +554,18 @@ impl PaintWindow {
             let mut e = self.editor_mut();
             let active = e.doc.active();
             e.doc.set_layer_opacity(active, (percent * 255.0 / 100.0).round() as u8);
+        }
+        self.refresh_view();
+    }
+
+    fn set_blend(&self, selected: u32) {
+        if self.updating.get() {
+            return;
+        }
+        {
+            let mut e = self.editor_mut();
+            let active = e.doc.active();
+            e.doc.set_layer_blend(active, BlendMode::ALL[selected as usize % BlendMode::ALL.len()]);
         }
         self.refresh_view();
     }
@@ -720,7 +795,15 @@ fn main_menu() -> gio::Menu {
     );
     menu.append_submenu(
         Some("_Adjustments"),
-        &section(&[("_Invert Colors", "win.invert"), ("_Black and White", "win.black-and-white")]),
+        &section(&[
+            ("_Auto-Level", "win.auto-level"),
+            ("_Black and White", "win.black-and-white"),
+            ("Brightness and _Contrast…", "win.brightness-contrast"),
+            ("_Hue and Saturation…", "win.hue-saturation"),
+            ("_Invert Colors", "win.invert"),
+            ("_Posterize…", "win.posterize"),
+            ("_Sepia", "win.sepia"),
+        ]),
     );
     menu.append_section(None, &section(&[("Actual _Size", "win.zoom-reset")]));
     menu

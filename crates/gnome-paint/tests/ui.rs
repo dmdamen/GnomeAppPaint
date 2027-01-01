@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gnome_paint::file;
 use gnome_paint::window::{NEW_SIZE, PaintWindow, from_gdk, to_gdk};
-use gnome_paint_core::{Image, Rgba, ShapeStyle, Tool};
+use gnome_paint_core::{BlendMode, Image, Rgba, ShapeStyle, Tool};
 use gtk::{cairo, gdk};
 
 const RED: Rgba = Rgba::new(255, 0, 0, 255);
@@ -352,6 +352,84 @@ fn visibility_and_opacity_controls() {
     assert_eq!(w.opacity.value(), 100.0);
 }
 
+fn blend_mode_follows_the_active_layer() {
+    let w = window();
+    act(&w, "win.layer-add");
+    let multiply = BlendMode::ALL.iter().position(|m| *m == BlendMode::Multiply).unwrap() as u32;
+    w.blend.set_selected(multiply);
+    let shown = w.blend.selected_item().and_downcast::<gtk::StringObject>().unwrap();
+    assert_eq!(shown.string(), "Multiply");
+    assert_eq!(w.editor().doc.layers()[1].blend, BlendMode::Multiply);
+    w.layers.select_row(w.layers.row_at_index(1).as_ref());
+    assert_eq!(w.blend.selected(), 0);
+    w.layers.select_row(w.layers.row_at_index(0).as_ref());
+    assert_eq!(w.blend.selected(), multiply);
+    act(&w, "win.undo");
+    assert_eq!(w.blend.selected(), 0);
+}
+
+/// A window with a small picture in one grey.
+fn gray_window(v: u8) -> PaintWindow {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gray.png");
+    write_png(&path, &Image::new(4, 3, Rgba::new(v, v, v, 255)));
+    let w = window();
+    assert!(w.open(&path));
+    w
+}
+
+fn instant_adjustments_change_the_layer() {
+    let w = gray_window(128);
+    act(&w, "win.sepia");
+    assert_eq!(pixel(&w, 0, 0), Rgba::new(147, 128, 112, 255));
+    // A single colour has no range to stretch.
+    act(&w, "win.auto-level");
+    assert_eq!(pixel(&w, 0, 0), Rgba::new(147, 128, 112, 255));
+}
+
+fn sliders(w: &PaintWindow) -> Vec<gtk::Scale> {
+    let dialog = alert(w).expect("a dialog");
+    descendants(dialog.upcast_ref()).into_iter().filter_map(|c| c.downcast::<gtk::Scale>().ok()).collect()
+}
+
+fn adjustment_dialog_previews_then_applies() {
+    let w = window();
+    act(&w, "win.brightness-contrast");
+    assert_eq!(alert(&w).unwrap().heading().unwrap(), "Brightness and Contrast");
+    let s = sliders(&w);
+    assert_eq!(s.iter().map(|s| s.value()).collect::<Vec<_>>(), [0.0, 0.0]);
+    s[0].set_value(-55.0);
+    assert_eq!(pixel(&w, 0, 0), Rgba::new(200, 200, 200, 255));
+    assert!(!w.is_action_enabled("undo"));
+    s[0].set_value(-5.0);
+    respond(&w, "apply");
+    assert_eq!(pixel(&w, 0, 0), Rgba::new(250, 250, 250, 255));
+    act(&w, "win.undo");
+    assert_eq!(pixel(&w, 0, 0), Rgba::WHITE);
+}
+
+fn cancelled_adjustment_leaves_the_picture() {
+    let w = window();
+    act(&w, "win.hue-saturation");
+    let s = sliders(&w);
+    assert_eq!(s.iter().map(|s| s.value()).collect::<Vec<_>>(), [0.0, 100.0, 0.0]);
+    s[2].set_value(-100.0);
+    assert_eq!(pixel(&w, 0, 0), Rgba::BLACK);
+    respond(&w, "cancel");
+    assert_eq!(pixel(&w, 0, 0), Rgba::WHITE);
+    assert!(!w.is_action_enabled("undo"));
+}
+
+fn posterize_dialog_applies_its_default() {
+    let w = gray_window(20);
+    act(&w, "win.posterize");
+    assert_eq!(sliders(&w)[0].value(), 16.0);
+    // What the dialog shows is what Apply does, without touching a slider.
+    assert_eq!(pixel(&w, 0, 0), Rgba::new(17, 17, 17, 255));
+    respond(&w, "apply");
+    assert_eq!(pixel(&w, 0, 0), Rgba::new(17, 17, 17, 255));
+}
+
 // Files -----------------------------------------------------------------------
 
 fn save_and_open_round_trip() {
@@ -609,6 +687,11 @@ fn main() {
         ("visibility_check_belongs_to_its_row", visibility_check_belongs_to_its_row),
         ("visibility_and_opacity_controls", visibility_and_opacity_controls),
         ("canvas_shows_the_picture_over_a_checkerboard", canvas_shows_the_picture_over_a_checkerboard),
+        ("blend_mode_follows_the_active_layer", blend_mode_follows_the_active_layer),
+        ("instant_adjustments_change_the_layer", instant_adjustments_change_the_layer),
+        ("adjustment_dialog_previews_then_applies", adjustment_dialog_previews_then_applies),
+        ("cancelled_adjustment_leaves_the_picture", cancelled_adjustment_leaves_the_picture),
+        ("posterize_dialog_applies_its_default", posterize_dialog_applies_its_default),
         ("failed_save_says_why", failed_save_says_why),
         ("open_and_save_as_show_file_dialogs", open_and_save_as_show_file_dialogs),
         ("main_menu_has_the_file_actions", main_menu_has_the_file_actions),

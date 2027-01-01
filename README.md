@@ -54,3 +54,6 @@ Work test-first: write the failing test, then the code.
 ## License
 
 GPL-2.0-only. See [LICENSE](LICENSE).
+
+The blend modes and several adjustments are translated from Paint.NET 3.36,
+which is under the MIT License: see [LICENSES/Paint.NET.txt](LICENSES/Paint.NET.txt).
