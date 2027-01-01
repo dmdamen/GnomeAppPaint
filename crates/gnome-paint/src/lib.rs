@@ -4,9 +4,11 @@
 pub mod adjustments;
 pub mod application;
 mod clipboard;
+mod effects;
 pub mod file;
 mod lettering;
 mod resources;
+mod settings;
 mod sizes;
 pub mod window;
 

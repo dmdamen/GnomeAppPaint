@@ -6,8 +6,9 @@ with GTK 4 and libadwaita.
 ## Features
 
 - **Selections:** rectangle, ellipse, lasso and magic wand; replace, add,
-  subtract, intersect or invert (Ctrl adds, Alt subtracts). Painting, filling
-  and adjustments stay inside the selection. Invert, erase, fill, crop to it.
+  subtract, intersect or invert (Ctrl adds, Alt subtracts). Painting, filling,
+  adjustments and effects stay inside the selection. Invert, erase, fill, crop
+  to it.
 - **Clipboard:** cut, copy and paste, also with other programs, into the
   layer, a new layer or a new picture. Offers to expand the canvas.
 - **Moving:** selected pixels (Ctrl leaves a copy) or only the selection, by
@@ -28,6 +29,8 @@ with GTK 4 and libadwaita.
   per-layer visibility and opacity.
 - **Image:** resize (four qualities), canvas size, rotate 90° or 180°,
   flip horizontally and vertically, invert colours, black and white.
+- **Effects:** gaussian, motion, radial and zoom blur, unfocus, median and
+  sharpen, with a live preview.
 - **History:** undo and redo for every change (30 steps).
 - **Files:** opens anything GDK can read (PNG, JPEG, TIFF, …); saves PNG,
   atomically, merging the layers. Asks before discarding unsaved changes.
@@ -77,7 +80,7 @@ Work test-first: write the failing test, then the code.
 
 GPL-2.0-only. See [LICENSE](LICENSE).
 
-The blend modes, several adjustments, gradients, recoloring, how selections
-combine and move, and how pictures are resized are translated from Paint.NET
-3.36, which is under the MIT License: see
+The blend modes, several adjustments, effects, gradients, recoloring, how
+selections combine and move, and how pictures are resized are translated from
+Paint.NET 3.36, which is under the MIT License: see
 [LICENSES/Paint.NET.txt](LICENSES/Paint.NET.txt).

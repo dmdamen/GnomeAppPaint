@@ -7,6 +7,7 @@ pub mod color;
 pub mod curve;
 pub mod document;
 pub mod editor;
+pub mod effect;
 pub mod gradient;
 pub mod image;
 pub mod piece;

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gnome_paint::file;
 use gnome_paint::window::{NEW_SIZE, PaintWindow, from_gdk, to_gdk};
-use gnome_paint_core::{BlendMode, CombineMode, Image, Rgba, ShapeStyle, Tool};
+use gnome_paint_core::{BlendMode, CombineMode, Image, Rgba, ShapeStyle, Tool, effect};
 use gtk::{cairo, gdk};
 
 const RED: Rgba = Rgba::new(255, 0, 0, 255);
@@ -1466,6 +1466,152 @@ fn cancelled_adjustment_leaves_the_picture() {
     assert!(!w.is_action_enabled("undo"));
 }
 
+/// A picture of 20 × 20 pixels of which the left half has `color`.
+fn halves(color: Rgba) -> Image {
+    let mut image = Image::new(20, 20, Rgba::WHITE);
+    (0..200).for_each(|i| image.set(i % 10, i / 10, color));
+    image
+}
+
+fn picture_window(image: &Image) -> PaintWindow {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("picture.png");
+    write_png(&path, image);
+    let w = window();
+    assert!(w.open(&path));
+    settle();
+    w
+}
+
+fn halves_window() -> PaintWindow {
+    picture_window(&halves(Rgba::BLACK))
+}
+
+/// Waits until the effect is shown with the current settings.
+fn rendered(w: &PaintWindow) {
+    wait_until("the effect", || alert(w).unwrap().is_response_enabled("apply"));
+}
+
+fn effect_dialog_previews_then_applies() {
+    let w = halves_window();
+    let before = w.editor().doc.active_image().clone();
+    act(&w, "win.gaussian-blur");
+    assert!(!alert(&w).unwrap().is_response_enabled("apply"), "not before it is shown");
+    rendered(&w);
+    assert_eq!(alert(&w).unwrap().heading().unwrap(), "Gaussian Blur");
+    assert!(pixel(&w, 9, 5).r > 0 && pixel(&w, 7, 5) == Rgba::BLACK);
+    assert!(!w.is_action_enabled("undo"));
+    // Only the last one counts, and each starts from the original.
+    for radius in [200.0, 9.0, 0.0, 5.0] {
+        sliders(&w)[0].set_value(radius);
+        assert!(!alert(&w).unwrap().is_response_enabled("apply"));
+    }
+    rendered(&w);
+    assert!(pixel(&w, 5, 5).r > 0 && pixel(&w, 4, 5) == Rgba::BLACK);
+    respond(&w, "apply");
+    assert!(pixel(&w, 5, 5).r > 0);
+    act(&w, "win.undo");
+    assert!(*w.editor().doc.active_image() == before);
+    assert!(!w.is_action_enabled("undo"));
+}
+
+fn cancelled_effect_leaves_the_picture() {
+    let w = halves_window();
+    let before = w.editor().doc.active_image().clone();
+    act(&w, "win.sharpen");
+    // Once after it was shown, and once before.
+    rendered(&w);
+    respond(&w, "cancel");
+    act(&w, "win.gaussian-blur");
+    respond(&w, "cancel");
+    let until = Instant::now() + Duration::from_millis(300);
+    wait_until("any late result", || Instant::now() > until);
+    assert!(*w.editor().doc.active_image() == before);
+    assert!(!w.is_action_enabled("undo"));
+}
+
+fn effects_give_way_to_other_changes() {
+    let w = halves_window();
+    act(&w, "win.gaussian-blur");
+    rendered(&w);
+    act(&w, "win.invert");
+    sliders(&w)[0].set_value(9.0);
+    rendered(&w);
+    let inverted = |w: &PaintWindow| (pixel(w, 0, 0), pixel(w, 9, 5), pixel(w, 10, 5));
+    assert_eq!(inverted(&w), (Rgba::WHITE, Rgba::WHITE, Rgba::BLACK));
+    respond(&w, "apply");
+    assert_eq!(inverted(&w), (Rgba::WHITE, Rgba::WHITE, Rgba::BLACK));
+    act(&w, "win.undo");
+    assert_eq!(pixel(&w, 0, 0), Rgba::BLACK);
+    assert!(!w.is_action_enabled("undo"));
+}
+
+fn motion_blur_has_a_check_box() {
+    let w = halves_window();
+    act(&w, "win.motion-blur");
+    rendered(&w);
+    let s = sliders(&w);
+    assert_eq!(s.iter().map(|s| s.value()).collect::<Vec<_>>(), [25.0, 10.0]);
+    s[0].set_value(0.0);
+    s[1].set_value(4.0);
+    rendered(&w);
+    assert!(pixel(&w, 8, 5).r > 0 && pixel(&w, 11, 5).r < 255, "to both sides");
+    let all = descendants(alert(&w).unwrap().upcast_ref());
+    let check = all.into_iter().find_map(|c| c.downcast::<gtk::CheckButton>().ok()).unwrap();
+    assert_eq!((check.label().unwrap().as_str(), check.is_active()), ("Centered", true));
+    check.set_active(false);
+    rendered(&w);
+    assert!(pixel(&w, 9, 5) == Rgba::BLACK && pixel(&w, 13, 5).r < 255, "only forward");
+    respond(&w, "cancel");
+}
+
+fn every_effect_works() {
+    // What it is called, its first settings, and ones that show in the picture.
+    for (action, title, defaults, changed) in [
+        ("radial-blur", "Radial Blur", vec![2.0, 0.0, 0.0, 2.0], vec![90.0, 100.0, -100.0, 1.0]),
+        ("unfocus", "Unfocus", vec![4.0], vec![2.0]),
+        ("zoom-blur", "Zoom Blur", vec![10.0, 0.0, 0.0], vec![100.0, 100.0, -100.0]),
+        ("median", "Median", vec![10.0, 50.0], vec![2.0, 10.0]),
+        ("sharpen", "Sharpen", vec![2.0], vec![3.0]),
+    ] {
+        // Sharpening needs something between black and white.
+        let mut before = halves(Rgba::new(90, 90, 90, 255));
+        before.set(5, 5, Rgba::new(120, 120, 120, 255));
+        let w = picture_window(&before);
+        act(&w, &format!("win.{action}"));
+        rendered(&w);
+        assert_eq!(alert(&w).unwrap().heading().unwrap(), title);
+        let s = sliders(&w);
+        assert_eq!(s.iter().map(|s| s.value()).collect::<Vec<_>>(), defaults, "{action}");
+        s.iter().zip(changed).for_each(|(s, v)| s.set_value(v));
+        rendered(&w);
+        respond(&w, "apply");
+        let (e, center) = (w.editor(), (1.0, -1.0));
+        let expected = match action {
+            "radial-blur" => effect::radial_blur(&before, 90.0, 1, center),
+            "unfocus" => effect::unfocus(&before, 2),
+            "zoom-blur" => effect::zoom_blur(&before, 100, center),
+            "median" => effect::median(&before, 2, 10),
+            _ => effect::sharpen(&before, 3),
+        };
+        assert!(expected != before, "{action} does something");
+        assert!(*e.doc.active_image() == expected, "{action}");
+    }
+}
+
+fn menu_has_the_effects() {
+    let w = window();
+    let button = descendants(w.window.upcast_ref())
+        .into_iter()
+        .filter_map(|c| c.downcast::<gtk::MenuButton>().ok())
+        .find(|b| b.menu_model().is_some())
+        .unwrap();
+    let actions: Vec<_> = menu_accels(&button.menu_model().unwrap()).into_iter().map(|(a, _)| a).collect();
+    for name in ["gaussian-blur", "motion-blur", "radial-blur", "unfocus", "zoom-blur", "median", "sharpen"] {
+        assert!(actions.contains(&format!("win.{name}")), "{name}");
+    }
+}
+
 fn posterize_dialog_applies_its_default() {
     let w = gray_window(20);
     act(&w, "win.posterize");
@@ -1792,6 +1938,12 @@ fn main() {
         ("instant_adjustments_change_the_layer", instant_adjustments_change_the_layer),
         ("adjustment_dialog_previews_then_applies", adjustment_dialog_previews_then_applies),
         ("cancelled_adjustment_leaves_the_picture", cancelled_adjustment_leaves_the_picture),
+        ("effect_dialog_previews_then_applies", effect_dialog_previews_then_applies),
+        ("cancelled_effect_leaves_the_picture", cancelled_effect_leaves_the_picture),
+        ("effects_give_way_to_other_changes", effects_give_way_to_other_changes),
+        ("motion_blur_has_a_check_box", motion_blur_has_a_check_box),
+        ("every_effect_works", every_effect_works),
+        ("menu_has_the_effects", menu_has_the_effects),
         ("posterize_dialog_applies_its_default", posterize_dialog_applies_its_default),
         ("failed_save_says_why", failed_save_says_why),
         ("open_and_save_as_show_file_dialogs", open_and_save_as_show_file_dialogs),

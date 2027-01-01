@@ -222,7 +222,7 @@ impl Document {
     }
 
     /// A number that differs after every change, undo, save or other layer.
-    pub(crate) fn changes(&self) -> u64 {
+    pub fn changes(&self) -> u64 {
         self.changes
     }
 
@@ -577,6 +577,32 @@ impl Document {
         self.map_selected(f);
     }
 
+    /// Shows an image of the same size in place of the active layer, as far as
+    /// selected, like [`Document::preview`].
+    pub fn preview_image(&mut self, image: &Image) {
+        if (image.width(), image.height()) != (self.width(), self.height()) {
+            return;
+        }
+        self.cancel_preview();
+        self.changes += 1;
+        self.previewed = Some(self.active_image().clone());
+        let (shown, selection) = self.paintable();
+        for (i, (shown, pixel)) in shown.pixels_mut().iter_mut().zip(image.pixels()).enumerate() {
+            if selection.is_none_or(|s| s.mask()[i]) {
+                *shown = *pixel;
+            }
+        }
+    }
+
+    /// Makes what the preview shows real, as one undo step.
+    pub fn keep_preview(&mut self) {
+        if self.previewed.is_some() {
+            let shown = self.active_image().clone();
+            self.checkpoint();
+            *self.active_image_mut() = shown;
+        }
+    }
+
     pub fn cancel_preview(&mut self) {
         if let Some(image) = self.previewed.take() {
             *self.active_image_mut() = image;
@@ -915,6 +941,36 @@ mod tests {
         assert_eq!(first_pixel(&doc), gray(100));
         doc.undo();
         assert_eq!(first_pixel(&doc), gray(200));
+    }
+
+    #[test]
+    fn previews_of_a_whole_image_can_be_kept() {
+        let mut doc = two_grays();
+        let before = doc.active_image().clone();
+        let steps = doc.undo_steps();
+        doc.keep_preview();
+        assert_eq!(doc.undo_steps(), steps, "there is none");
+        let (width, height) = (doc.width(), doc.height());
+        doc.select(Some(Selection::from_points(width, height, [(0, 0)])));
+        let (steps, changes) = (doc.undo_steps(), doc.changes());
+        doc.preview_image(&Image::new(width, height, RED));
+        doc.preview_image(&Image::new(width, height, gray(7)));
+        assert!(doc.changes() > changes);
+        assert_eq!((first_pixel(&doc), doc.undo_steps()), (gray(7), steps));
+        assert_eq!(doc.active_image().pixels()[1..], before.pixels()[1..], "only what is selected");
+        doc.keep_preview();
+        assert_eq!((first_pixel(&doc), doc.undo_steps()), (gray(7), steps + 1));
+        doc.undo();
+        assert_eq!(doc.active_image(), &before);
+    }
+
+    #[test]
+    fn previews_have_the_size_of_the_picture() {
+        let mut doc = two_grays();
+        let before = doc.active_image().clone();
+        doc.preview_image(&Image::new(doc.width() + 1, doc.height(), RED));
+        doc.preview_image(&Image::new(doc.width(), doc.height() + 1, RED));
+        assert_eq!(doc.active_image(), &before);
     }
 
     #[test]

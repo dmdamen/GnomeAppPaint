@@ -14,6 +14,7 @@ use gnome_paint_core::{
 use gtk::{cairo, gdk, gio, glib, pango};
 
 use crate::adjustments::ADJUSTMENTS;
+use crate::effects::{EFFECTS, Effect};
 use crate::resources;
 use crate::{clipboard, file, lettering, sizes};
 
@@ -575,6 +576,9 @@ impl PaintWindow {
                     },
                 );
             });
+        }
+        for effect in EFFECTS.iter().flat_map(|(_, effects)| *effects) {
+            self.add_action(effect.action, with.clone(), move |this| this.ask_effect(effect));
         }
         self.add_action("resize", with.clone(), |this| {
             let w = this.weak();
@@ -1143,6 +1147,38 @@ impl PaintWindow {
         self.refresh_view();
     }
 
+    fn ask_effect(&self, effect: &'static Effect) {
+        let (shown, chosen) = (self.weak(), self.weak());
+        let (source, changes) = {
+            let e = self.editor();
+            (e.doc.active_image().clone(), Cell::new(e.doc.changes()))
+        };
+        effect.ask(
+            &self.window,
+            source,
+            move |image| {
+                // Not if something else changed the picture meanwhile.
+                if let Some(this) = shown.upgrade().map(PaintWindow)
+                    && this.editor().doc.changes() == changes.get()
+                {
+                    this.editor_mut().doc.preview_image(image);
+                    changes.set(this.editor().doc.changes());
+                    this.refresh_view();
+                }
+            },
+            move |keep| {
+                if let Some(this) = chosen.upgrade().map(PaintWindow) {
+                    if keep {
+                        this.editor_mut().doc.keep_preview();
+                    } else {
+                        this.editor_mut().doc.cancel_preview();
+                    }
+                    this.refresh_view();
+                }
+            },
+        );
+    }
+
     // Text ----------------------------------------------------------------------
 
     fn text_style(&self) -> lettering::Style {
@@ -1578,6 +1614,15 @@ fn main_menu() -> gio::Menu {
             ("_Sepia", "win.sepia"),
         ]),
     );
+    let effects = gio::Menu::new();
+    for (category, of_it) in EFFECTS {
+        let items = gio::Menu::new();
+        for effect in *of_it {
+            items.append(Some(&format!("{}…", effect.title)), Some(&format!("win.{}", effect.action)));
+        }
+        effects.append_section(Some(category), &items);
+    }
+    menu.append_submenu(Some("_Effects"), &effects);
     menu.append_section(None, &section(&[("Actual _Size", "win.zoom-reset")]));
     menu
 }
