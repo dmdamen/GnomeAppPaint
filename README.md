@@ -13,13 +13,13 @@ with GTK 4 and libadwaita.
 - **Moving:** selected pixels (Ctrl leaves a copy) or only the selection, by
   dragging or with the arrow keys (Ctrl: ten pixels).
 - **Tools:** brush, pencil, eraser, line, rectangle, ellipse (outline, fill or
-  both), paint bucket with tolerance, colour picker. Left button paints with the
+  both), all antialiased if you like, paint bucket with tolerance, colour picker. Left button paints with the
   primary colour, right button with the secondary one.
 - **Layers:** add, delete, duplicate, move up and down, merge down, flatten;
   per-layer visibility and opacity.
-- **Image:** rotate 90° either way, flip horizontally and vertically, invert
-  colours, black and white.
-- **History:** undo and redo for every change (100 steps).
+- **Image:** resize (four qualities), canvas size, rotate 90° or 180°,
+  flip horizontally and vertically, invert colours, black and white.
+- **History:** undo and redo for every change (30 steps).
 - **Files:** opens anything GDK can read (PNG, JPEG, TIFF, …); saves PNG,
   atomically, merging the layers. Asks before discarding unsaved changes.
 - **View:** zoom from 12.5% to 3200%, transparency checkerboard.
@@ -36,7 +36,8 @@ with GTK 4 and libadwaita.
 | Delete / Backspace | Erase / fill the selection |
 | Ctrl+Shift+X | Crop to selection |
 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Zoom in / out / 100% |
-| Ctrl+H / Ctrl+G | Rotate clockwise / counter-clockwise |
+| Ctrl+R / Ctrl+Shift+R | Resize / canvas size |
+| Ctrl+H / Ctrl+G / Ctrl+J | Rotate clockwise / counter-clockwise / 180° |
 | Ctrl+Shift+I / Ctrl+Shift+G | Invert colours / Black and white |
 | Ctrl+Shift+N / Ctrl+Shift+D / Ctrl+M / Ctrl+Shift+F | New layer, Duplicate, Merge down, Flatten |
 | Ctrl+W / Ctrl+Q | Close |
@@ -67,6 +68,6 @@ Work test-first: write the failing test, then the code.
 
 GPL-2.0-only. See [LICENSE](LICENSE).
 
-The blend modes, several adjustments and how selections combine and move are
-translated from Paint.NET 3.36,
+The blend modes, several adjustments, how selections combine and move, and how
+pictures are resized are translated from Paint.NET 3.36,
 which is under the MIT License: see [LICENSES/Paint.NET.txt](LICENSES/Paint.NET.txt).

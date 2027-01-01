@@ -49,6 +49,75 @@ pub fn tip(width: u32) -> Vec<Point> {
     points
 }
 
+/// A share of a pixel, 0 to 1, as 0 to 255.
+fn share(part: f64) -> u8 {
+    (part.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// How many pixels a line `width` pixels thick reaches beyond its ends.
+fn reach(width: i32) -> i32 {
+    width / 2
+}
+
+/// The pixels of a picture of size `within` that a line with round ends
+/// covers, `width` pixels thick, and how much of each (255 is all of it).
+pub fn smooth_line(from: Point, to: Point, width: u32, within: (u32, u32)) -> Vec<(Point, u8)> {
+    let w = width.max(1) as i32;
+    // An even width fits whole pixels when it lies between two of them.
+    let shift = if w % 2 == 0 { 0.5 } else { 0.0 };
+    let start = (f64::from(from.0) + shift, f64::from(from.1) + shift);
+    let along = (f64::from(to.0 - from.0), f64::from(to.1 - from.1));
+    let length2 = along.0 * along.0 + along.1 * along.1;
+    let reach = reach(w);
+    let span = |a: i32, b: i32, size: u32| (a.min(b) - reach).max(0)..=(a.max(b) + reach).min(size as i32 - 1);
+    let mut points = Vec::new();
+    for y in span(from.1, to.1, within.1) {
+        for x in span(from.0, to.0, within.0) {
+            let (px, py) = (f64::from(x) - start.0, f64::from(y) - start.1);
+            // How far along the line its nearest point is; 0 for a dot.
+            let t = ((px * along.0 + py * along.1) / length2.max(1.0)).clamp(0.0, 1.0);
+            let distance = (px - t * along.0).hypot(py - t * along.1);
+            let covered = share((f64::from(w) + 1.0) / 2.0 - distance);
+            if covered > 0 {
+                points.push(((x, y), covered));
+            }
+        }
+    }
+    points
+}
+
+/// The pixels of the ellipse in the box spanned by corners `a` and `b`, and
+/// how much of each its outline (`width` thick) and its inside cover.
+pub fn smooth_ellipse(a: Point, b: Point, width: u32) -> Vec<(Point, u8, u8)> {
+    let (x0, x1, y0, y1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
+    let (rx, ry) = (f64::from(x1 - x0 + 1) / 2.0, f64::from(y1 - y0 + 1) / 2.0);
+    let inset = f64::from(width.max(1));
+    let mut points = Vec::new();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = (f64::from(x - x0) + 0.5 - rx, f64::from(y - y0) + 0.5 - ry);
+            let all = ellipse_share(p, (rx, ry));
+            let inside = ellipse_share(p, (rx - inset, ry - inset));
+            if all > 0 {
+                points.push(((x, y), all - inside, inside));
+            }
+        }
+    }
+    points
+}
+
+/// How much of the pixel with its middle at `p` lies in the ellipse around
+/// (0, 0) with these radii.
+fn ellipse_share(p: (f64, f64), (rx, ry): (f64, f64)) -> u8 {
+    if rx <= 0.0 || ry <= 0.0 {
+        return 0;
+    }
+    // 1 on the edge; divided by its slope, this is nearly the distance.
+    let at = (p.0 / rx).hypot(p.1 / ry);
+    let slope = (p.0 / (rx * rx)).hypot(p.1 / (ry * ry));
+    if slope == 0.0 { 255 } else { share(0.5 - at * (at - 1.0) / slope) }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     Rectangle,
@@ -283,5 +352,86 @@ mod tests {
         let p = [(0, 0), (6, 0), (6, 6), (0, 6), (0, 0), (2, 2), (4, 2), (4, 4), (2, 4), (2, 2)];
         let filled = polygon(&p, 9, 9);
         assert!(filled.contains(&(1, 1)) && filled.contains(&(5, 3)) && !filled.contains(&(3, 3)));
+    }
+
+    fn coverage(points: &[(Point, u8)], p: Point) -> u8 {
+        points.iter().find(|(q, _)| *q == p).map_or(0, |(_, c)| *c)
+    }
+
+    #[test]
+    fn straight_smooth_lines_are_crisp() {
+        let line = smooth_line((2, 2), (5, 2), 1, (8, 8));
+        assert_eq!(line, [((2, 2), 255), ((3, 2), 255), ((4, 2), 255), ((5, 2), 255)]);
+        // An even width lies right and below, as with the hard tip.
+        let line = smooth_line((1, 1), (4, 1), 2, (8, 8));
+        let row = |y| (1..=5).zip([202, 255, 255, 255, 202]).map(move |(x, c)| ((x, y), c));
+        assert_eq!(line, row(1).chain(row(2)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn slanted_smooth_lines_have_soft_edges() {
+        let line = smooth_line((3, 3), (0, 0), 1, (8, 8));
+        assert_eq!(coverage(&line, (1, 1)), 255);
+        assert_eq!((coverage(&line, (1, 0)), coverage(&line, (1, 2))), (75, 75));
+        assert_eq!(coverage(&line, (2, 0)), 0);
+        assert_eq!(line.len(), 4 + 6);
+    }
+
+    #[test]
+    fn a_smooth_dot_is_round() {
+        let dot = smooth_line((3, 3), (3, 3), 3, (8, 8));
+        assert_eq!(dot.len(), 9);
+        assert_eq!((coverage(&dot, (4, 3)), coverage(&dot, (4, 4)), coverage(&dot, (2, 2))), (255, 149, 149));
+        assert_eq!(smooth_line((3, 3), (3, 3), 0, (8, 8)), [((3, 3), 255)]);
+        // Large enough to need the whole box around it.
+        let dot = smooth_line((10, 10), (10, 10), 9, (30, 30));
+        assert_eq!((coverage(&dot, (6, 10)), coverage(&dot, (14, 10)), coverage(&dot, (10, 14))), (255, 255, 255));
+    }
+
+    #[test]
+    fn smooth_lines_look_no_further_than_they_reach() {
+        assert_eq!([1, 2, 3, 9, 10].map(reach), [0, 1, 1, 4, 5]);
+    }
+
+    #[test]
+    fn smooth_lines_stay_inside_the_picture() {
+        let line = smooth_line((-5, 1), (20, 1), 1, (4, 3));
+        assert_eq!(line, [((0, 1), 255), ((1, 1), 255), ((2, 1), 255), ((3, 1), 255)]);
+        assert_eq!(smooth_line((-5, -5), (-5, -5), 3, (4, 3)), []);
+        assert_eq!(smooth_line((9, 9), (9, 9), 3, (4, 3)), []);
+    }
+
+    #[test]
+    fn smooth_circle() {
+        let circle = smooth_ellipse((6, 6), (0, 0), 1);
+        let at = |x, y| circle.iter().find(|(p, ..)| *p == (x, y)).map(|(_, o, i)| (*o, *i));
+        assert_eq!(at(3, 3), Some((0, 255)));
+        assert_eq!(
+            (at(3, 0), at(0, 3), at(6, 3), at(3, 6)),
+            (Some((255, 0)), Some((255, 0)), Some((255, 0)), Some((255, 0)))
+        );
+        assert_eq!(at(0, 0), None);
+        assert_eq!((at(1, 0), at(6, 5)), (Some((101, 0)), Some((101, 0))));
+        assert_eq!((at(1, 1), at(5, 5)), (Some((211, 44)), Some((211, 44))));
+        // The same one elsewhere.
+        let moved = smooth_ellipse((10, 20), (16, 26), 1);
+        assert_eq!(moved, circle.iter().map(|((x, y), o, i)| ((x + 10, y + 20), *o, *i)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn smooth_ellipse_in_a_wide_box() {
+        let ellipse = smooth_ellipse((0, 0), (8, 2), 1);
+        let at = |x, y| ellipse.iter().find(|(p, ..)| *p == (x, y)).map(|(_, o, i)| (*o, *i));
+        assert_eq!((at(4, 1), at(0, 1), at(4, 0)), (Some((0, 255)), Some((255, 0)), Some((255, 0))));
+        assert_eq!(at(0, 0), Some((63, 0)));
+    }
+
+    #[test]
+    fn smooth_ellipse_thinner_than_its_outline_is_all_outline() {
+        assert_eq!(smooth_ellipse((2, 2), (2, 2), 1), [((2, 2), 255, 0)]);
+        for (to, width) in [((4, 4), 9), ((8, 1), 1), ((1, 8), 1), ((8, 1), 3), ((1, 8), 3)] {
+            let ellipse = smooth_ellipse((0, 0), to, width);
+            assert!(!ellipse.is_empty() && ellipse.iter().all(|(_, _, inside)| *inside == 0), "{to:?}");
+        }
     }
 }

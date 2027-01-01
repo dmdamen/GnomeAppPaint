@@ -9,14 +9,16 @@ pub mod editor;
 pub mod image;
 pub mod piece;
 pub mod raster;
+pub mod resample;
 pub mod selection;
 pub mod view;
 
 pub use blend::BlendMode;
 pub use color::Rgba;
-pub use document::{Document, Layer};
+pub use document::{Anchor, Document, Layer, Side};
 pub use editor::{Editor, Keys, ShapeStyle, Tool};
-pub use image::Image;
+pub use image::{Image, is_size_allowed, proportional};
 pub use piece::Piece;
+pub use resample::Resampling;
 pub use selection::{CombineMode, Selection};
 pub use view::View;

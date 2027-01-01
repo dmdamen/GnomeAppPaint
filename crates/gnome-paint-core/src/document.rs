@@ -5,6 +5,7 @@ use crate::color::Rgba;
 use crate::image::Image;
 use crate::piece::Piece;
 use crate::raster::Point;
+use crate::resample::{Resampling, resized};
 use crate::selection::Selection;
 
 /// How many steps can be undone.
@@ -23,6 +24,37 @@ impl Layer {
     fn new(name: String, image: Image) -> Layer {
         Layer { name, image, visible: true, opacity: 255, blend: BlendMode::Normal }
     }
+}
+
+/// A place along one side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Side {
+    /// Left or top.
+    #[default]
+    Start,
+    Middle,
+    End,
+}
+
+impl Side {
+    pub const ALL: [Side; 3] = [Side::Start, Side::Middle, Side::End];
+
+    /// Where a side of `old` pixels starts in one of `new`.
+    fn offset(self, old: u32, new: u32) -> i32 {
+        let room = new as i32 - old as i32;
+        match self {
+            Side::Start => 0,
+            Side::Middle => room / 2,
+            Side::End => room,
+        }
+    }
+}
+
+/// Where the picture stays when its canvas changes size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Anchor {
+    pub x: Side,
+    pub y: Side,
 }
 
 /// Pixels lifted off the active layer, which can still be moved. The layer's
@@ -453,22 +485,40 @@ impl Document {
     }
 
     /// Makes the picture at least `width` × `height`, adding room at the right
-    /// and the bottom: `background` in the lowest layer, transparent in others.
+    /// and the bottom.
     pub fn expand_canvas(&mut self, width: u32, height: u32, background: Rgba) {
-        let (width, height) = (width.max(self.width()), height.max(self.height()));
-        if (width, height) == (self.width(), self.height()) {
-            return;
-        }
-        self.checkpoint();
-        for (i, layer) in self.layers.iter_mut().enumerate() {
-            let mut image = Image::new(width, height, if i == 0 { background } else { Rgba::TRANSPARENT });
-            Piece::from_image(layer.image.clone()).draw(&mut image);
-            layer.image = image;
-        }
-        self.selection = None;
+        self.resize_canvas(width.max(self.width()), height.max(self.height()), Anchor::default(), background);
     }
 
     // Image and adjustments ----------------------------------------------------
+
+    /// Scales the picture.
+    pub fn resize(&mut self, width: u32, height: u32, method: Resampling) {
+        self.change_size(width, height, |_, image| resized(image, width, height, method));
+    }
+
+    /// Adds or cuts room around the picture. New room is `background` in the
+    /// lowest layer and transparent in the others.
+    pub fn resize_canvas(&mut self, width: u32, height: u32, anchor: Anchor, background: Rgba) {
+        let at = (anchor.x.offset(self.width(), width), anchor.y.offset(self.height(), height));
+        self.change_size(width, height, |layer, old| {
+            let mut image = Image::new(width, height, if layer == 0 { background } else { Rgba::TRANSPARENT });
+            let mut piece = Piece::from_image(old.clone());
+            piece.at = at;
+            piece.draw(&mut image);
+            image
+        });
+    }
+
+    fn change_size(&mut self, width: u32, height: u32, f: impl Fn(usize, &Image) -> Image) {
+        if (width, height) != (self.width(), self.height()) {
+            self.checkpoint();
+            for (i, layer) in self.layers.iter_mut().enumerate() {
+                layer.image = f(i, &layer.image);
+            }
+            self.selection = None;
+        }
+    }
 
     /// Applies `f` to every layer as one undo step (flips and rotations). The
     /// selection goes, as in Paint.NET.
@@ -511,6 +561,7 @@ fn blend_onto(below: &mut Image, layer: &Layer) {
 mod tests {
     use super::*;
     use crate::piece::Piece;
+    use crate::resample::Resampling;
 
     const RED: Rgba = Rgba::new(255, 0, 0, 255);
 
@@ -1096,5 +1147,49 @@ mod tests {
         assert_eq!(doc.undo_steps(), 3);
         doc.expand_canvas(3, 5, RED);
         assert_eq!(doc.undo_steps(), 3, "large enough already");
+    }
+
+    #[test]
+    fn resizes_every_layer() {
+        let mut doc = row(&[10, 20]);
+        doc.add_layer();
+        doc.select_all();
+        doc.resize(4, 1, Resampling::Nearest);
+        assert_eq!((doc.width(), doc.height()), (4, 1));
+        assert!(doc.selection().is_none());
+        assert_eq!(doc.active_image().pixels(), [Rgba::TRANSPARENT; 4]);
+        doc.set_active(0);
+        assert_eq!(values(&doc), [10, 10, 20, 20]);
+        let steps = doc.undo_steps();
+        doc.resize(4, 1, Resampling::Best);
+        assert_eq!(doc.undo_steps(), steps, "nothing to do");
+        doc.undo();
+        assert_eq!((doc.width(), doc.selection().is_some()), (2, true));
+    }
+
+    #[test]
+    fn canvas_size_keeps_the_picture_at_its_anchor() {
+        let at = |x, y| Anchor { x, y };
+        for (x, grown, shrunk) in [
+            (Side::Start, [1, 2, 3, 9, 9, 9], [1, 2]),
+            (Side::Middle, [9, 1, 2, 3, 9, 9], [1, 2]),
+            (Side::End, [9, 9, 9, 1, 2, 3], [2, 3]),
+        ] {
+            let nine = Rgba::new(9, 0, 0, 255);
+            let mut doc = row(&[1, 2, 3]);
+            doc.resize_canvas(6, 1, at(x, Side::Start), nine);
+            assert_eq!(values(&doc), grown, "{x:?}");
+            let mut doc = row(&[1, 2, 3]);
+            doc.resize_canvas(2, 1, at(x, Side::Start), nine);
+            assert_eq!(values(&doc), shrunk, "{x:?}");
+            let mut doc = row(&[1]);
+            doc.resize_canvas(1, 3, at(Side::Start, x), nine);
+            let expected = match x {
+                Side::Start => [1, 9, 9],
+                Side::Middle => [9, 1, 9],
+                Side::End => [9, 9, 1],
+            };
+            assert_eq!(values(&doc), expected, "{x:?} down");
+        }
     }
 }

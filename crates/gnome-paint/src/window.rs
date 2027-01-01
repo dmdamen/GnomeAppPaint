@@ -13,7 +13,7 @@ use gtk::{cairo, gdk, gio, glib};
 
 use crate::adjustments::ADJUSTMENTS;
 use crate::resources;
-use crate::{clipboard, file};
+use crate::{clipboard, file, sizes};
 
 /// Size of a new picture.
 pub const NEW_SIZE: (u32, u32) = (800, 600);
@@ -111,6 +111,7 @@ const DOCUMENT_ACTIONS: &[Action<Document>] = &[
     ("flip-horizontal", |d| d.transform(Image::flip_horizontal)),
     ("flip-vertical", |d| d.transform(Image::flip_vertical)),
     ("rotate-clockwise", |d| d.transform(Image::rotate_clockwise)),
+    ("rotate-180", |d| d.transform(Image::rotate_180)),
     ("rotate-counter-clockwise", |d| d.transform(Image::rotate_counter_clockwise)),
     ("invert", |d| d.adjust(Rgba::inverted)),
     ("black-and-white", |d| d.adjust(Rgba::gray)),
@@ -157,6 +158,8 @@ pub struct Inner {
     /// What a new selection does to the old one.
     pub combine: gtk::DropDown,
     combine_option: gtk::Box,
+    /// Soft edges or hard ones.
+    pub antialias: gtk::CheckButton,
     width_option: gtk::Box,
     shape_option: gtk::Box,
     tolerance_option: gtk::Box,
@@ -238,6 +241,8 @@ impl PaintWindow {
         combine.set_tooltip_text(Some("Ctrl adds to the selection, Alt takes away"));
         let combine_option = option("Selection", combine.upcast_ref());
         let width_option = option("Width", width.upcast_ref());
+        let antialias = gtk::CheckButton::builder().label("Antialiasing").margin_end(12).build();
+        options.append(&antialias);
         let shape_option = option("Style", shape_style.upcast_ref());
         let tolerance_option = option("Tolerance %", tolerance.upcast_ref());
         let options_bar = gtk::ScrolledWindow::builder()
@@ -422,6 +427,7 @@ impl PaintWindow {
             tool_image,
             combine,
             combine_option,
+            antialias,
             width_option,
             shape_option,
             tolerance_option,
@@ -497,6 +503,28 @@ impl PaintWindow {
                 );
             });
         }
+        self.add_action("resize", with.clone(), |this| {
+            let w = this.weak();
+            sizes::ask_resize(&this.window, this.size(), move |width, height, method| {
+                if let Some(this) = w.upgrade().map(PaintWindow) {
+                    this.editor_mut().doc.resize(width, height, method);
+                    this.refresh();
+                }
+            });
+        });
+        self.add_action("canvas-size", with.clone(), |this| {
+            let w = this.weak();
+            sizes::ask_canvas(&this.window, this.size(), move |width, height, anchor| {
+                if let Some(this) = w.upgrade().map(PaintWindow) {
+                    {
+                        let mut e = this.editor_mut();
+                        let background = e.secondary;
+                        e.doc.resize_canvas(width, height, anchor, background);
+                    }
+                    this.refresh();
+                }
+            });
+        });
         self.add_action("copy", with.clone(), |this| {
             this.copy();
         });
@@ -561,6 +589,8 @@ impl PaintWindow {
         }
         let read = with.clone();
         self.width.connect_value_changed(move |_| read(&|this| this.read_settings()));
+        let read = with.clone();
+        self.antialias.connect_toggled(move |_| read(&|this| this.read_settings()));
         let read = with.clone();
         self.tolerance.connect_value_changed(move |_| read(&|this| this.read_settings()));
         let read = with.clone();
@@ -637,7 +667,14 @@ impl PaintWindow {
         f: impl Fn(&PaintWindow) + 'static,
     ) {
         let action = gio::SimpleAction::new(name, None);
-        action.connect_activate(move |_, _| with(&f));
+        action.connect_activate(move |_, _| {
+            with(&|this| {
+                // A key may come while the pointer still draws: that ends the
+                // stroke, which would not fit the changed picture.
+                this.canvas_release();
+                f(this);
+            });
+        });
         self.window.add_action(&action);
     }
 
@@ -680,9 +717,9 @@ impl PaintWindow {
 
     /// Copies the tool settings from the editor to the widgets.
     fn show_settings(&self) {
-        let (tool, primary, secondary, width, style, tolerance) = {
+        let (tool, primary, secondary, width, antialias, style, tolerance) = {
             let e = self.editor();
-            (e.tool, e.primary, e.secondary, e.width, e.shape_style, e.tolerance)
+            (e.tool, e.primary, e.secondary, e.width, e.antialias, e.shape_style, e.tolerance)
         };
         self.updating(|| {
             for (t, button) in &self.tools {
@@ -692,6 +729,7 @@ impl PaintWindow {
             self.primary.set_rgba(&to_gdk(primary));
             self.secondary.set_rgba(&to_gdk(secondary));
             self.width.set_value(f64::from(width));
+            self.antialias.set_active(antialias);
             let style = SHAPE_STYLES.iter().position(|(s, _)| *s == style).unwrap_or(0);
             self.shape_style.set_selected(style as u32);
             self.tolerance.set_value(f64::from(tolerance));
@@ -704,6 +742,7 @@ impl PaintWindow {
         self.tool_name.set_label(tool.name());
         self.combine_option.set_visible(tool.selects());
         self.width_option.set_visible(tool.uses_width());
+        self.antialias.set_visible(tool.uses_antialias());
         self.shape_option.set_visible(tool.uses_shape_style());
         self.tolerance_option.set_visible(tool.uses_tolerance());
     }
@@ -717,6 +756,7 @@ impl PaintWindow {
         e.primary = from_gdk(&self.primary.rgba());
         e.secondary = from_gdk(&self.secondary.rgba());
         e.width = self.width.value_as_int() as u32;
+        e.antialias = self.antialias.is_active();
         e.shape_style = SHAPE_STYLES[self.shape_style.selected() as usize % SHAPE_STYLES.len()].0;
         e.combine = CombineMode::ALL[self.combine.selected() as usize % CombineMode::ALL.len()];
         e.tolerance = self.tolerance.value_as_int() as u8;
@@ -960,6 +1000,11 @@ impl PaintWindow {
 
     // Clipboard -----------------------------------------------------------------
 
+    fn size(&self) -> (u32, u32) {
+        let e = self.editor();
+        (e.doc.width(), e.doc.height())
+    }
+
     /// Copies the selected pixels; returns whether that worked.
     fn copy(&self) -> bool {
         let Some(piece) = self.editor().doc.copy_selection() else { return false };
@@ -985,10 +1030,8 @@ impl PaintWindow {
     /// Pastes `piece`. If it is larger than the picture, asks what to do.
     fn paste(&self, piece: Piece, into: PasteInto) {
         let (width, height) = (piece.image().width(), piece.image().height());
-        let fits = {
-            let e = self.editor();
-            width <= e.doc.width() && height <= e.doc.height()
-        };
+        let size = self.size();
+        let fits = width <= size.0 && height <= size.1;
         if fits {
             self.paste_now(piece, into);
             return;
@@ -1225,10 +1268,13 @@ fn main_menu() -> gio::Menu {
         Some("_Image"),
         &section(&[
             ("Cro_p to Selection", "win.crop-to-selection"),
+            ("_Resize…", "win.resize"),
+            ("Canvas _Size…", "win.canvas-size"),
             ("Flip _Horizontal", "win.flip-horizontal"),
             ("Flip _Vertical", "win.flip-vertical"),
             ("Rotate 90° _Clockwise", "win.rotate-clockwise"),
             ("Rotate 90° C_ounter-Clockwise", "win.rotate-counter-clockwise"),
+            ("Rotate _180°", "win.rotate-180"),
             ("_Flatten", "win.flatten"),
         ]),
     );

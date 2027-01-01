@@ -3,6 +3,22 @@
 use crate::color::Rgba;
 use crate::selection::Selection;
 
+/// Cairo cannot draw anything wider or higher.
+pub const MAX_SIDE: u32 = 32767;
+/// Every layer and undo step takes four bytes for each.
+const MAX_PIXELS: u64 = 100_000_000;
+
+/// Whether someone may ask for a picture of this size.
+pub fn is_size_allowed(width: u32, height: u32) -> bool {
+    let sides = 1..=MAX_SIDE;
+    sides.contains(&width) && sides.contains(&height) && u64::from(width) * u64::from(height) <= MAX_PIXELS
+}
+
+/// `side`, when a side of `from` pixels beside it becomes `to`.
+pub fn proportional(side: u32, from: u32, to: u32) -> u32 {
+    ((f64::from(side) * f64::from(to) / f64::from(from)).round() as u32).max(1)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
     width: u32,
@@ -15,6 +31,12 @@ impl Image {
     pub fn new(width: u32, height: u32, fill: Rgba) -> Image {
         let (width, height) = (width.max(1), height.max(1));
         Image { width, height, pixels: vec![fill; width as usize * height as usize] }
+    }
+
+    /// From `width` × `height` pixels, row by row.
+    pub(crate) fn from_pixels(width: u32, height: u32, pixels: Vec<Rgba>) -> Image {
+        debug_assert_eq!(pixels.len(), width as usize * height as usize);
+        Image { width, height, pixels }
     }
 
     /// From tightly packed RGBA bytes; `None` if the length does not match.
@@ -129,6 +151,10 @@ impl Image {
     pub fn rotate_counter_clockwise(&mut self) {
         self.transpose();
         self.flip_vertical();
+    }
+
+    pub fn rotate_180(&mut self) {
+        self.pixels.reverse();
     }
 
     fn transpose(&mut self) {
@@ -273,5 +299,29 @@ mod tests {
         let c = sample().crop(1, 0, 2, 2);
         assert_eq!((c.width(), c.height(), reds(&c)), (2, 2, vec![2, 3, 5, 6]));
         assert_eq!(reds(&sample().crop(0, 1, 1, 1)), [4]);
+    }
+
+    #[test]
+    fn rotates_half_a_turn() {
+        let mut i = sample();
+        i.rotate_180();
+        assert_eq!((i.width(), i.height(), reds(&i)), (3, 2, vec![6, 5, 4, 3, 2, 1]));
+    }
+
+    #[test]
+    fn sizes_have_limits() {
+        for (w, h) in [(1, 1), (32767, 1), (1, 32767), (10000, 10000)] {
+            assert!(is_size_allowed(w, h), "{w} × {h}");
+        }
+        for (w, h) in [(0, 1), (1, 0), (32768, 1), (1, 32768), (10000, 10001)] {
+            assert!(!is_size_allowed(w, h), "{w} × {h}");
+        }
+    }
+
+    #[test]
+    fn proportions_round_to_at_least_one() {
+        assert_eq!(proportional(300, 200, 100), 150);
+        assert_eq!(proportional(5, 2, 3), 8, "7.5 rounds up");
+        assert_eq!(proportional(1, 800, 10), 1);
     }
 }

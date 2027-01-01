@@ -206,6 +206,7 @@ fn brush_stroke_paints_and_marks_unsaved() {
 
 fn right_button_paints_with_the_secondary_color() {
     let w = window();
+    w.width.set_value(1.0);
     w.secondary.set_rgba(&to_gdk(RED));
     stroke(&w, (5, 5), (5, 5), true);
     assert_eq!(pixel(&w, 5, 5), RED);
@@ -476,6 +477,152 @@ fn menu_shows_the_editing_keys() {
         ("win.deselect", None),
     ] {
         assert!(accels.contains(&(action.into(), key.map(String::from))), "{action} in {accels:?}");
+    }
+}
+
+/// The number field with this title in the open dialog.
+fn spin_row(w: &PaintWindow, title: &str) -> adw::SpinRow {
+    descendants(alert(w).unwrap().upcast_ref())
+        .into_iter()
+        .filter_map(|c| c.downcast::<adw::SpinRow>().ok())
+        .find(|r| r.title() == title)
+        .expect(title)
+}
+
+fn in_dialog<T: IsA<gtk::Widget>>(w: &PaintWindow) -> Vec<T> {
+    descendants(alert(w).unwrap().upcast_ref()).into_iter().filter_map(|c| c.downcast::<T>().ok()).collect()
+}
+
+fn open_dialog(w: &PaintWindow, action: &str) {
+    act(w, action);
+    wait_until("the dialog", || alert(w).is_some());
+}
+
+fn resizing_keeps_the_proportions() {
+    let w = window();
+    open_dialog(&w, "win.resize");
+    let (width, height, percent) = (spin_row(&w, "Width"), spin_row(&w, "Height"), spin_row(&w, "Percentage"));
+    assert_eq!((width.value(), height.value(), percent.value()), (800.0, 600.0, 100.0));
+    width.set_value(400.0);
+    assert_eq!((height.value(), percent.value()), (300.0, 50.0));
+    height.set_value(1200.0);
+    assert_eq!((width.value(), percent.value()), (1600.0, 200.0));
+    percent.set_value(25.0);
+    assert_eq!((width.value(), height.value()), (200.0, 150.0));
+    respond(&w, "apply");
+    assert_eq!(w.status.label(), "200 × 150 · 100%");
+
+    open_dialog(&w, "win.resize");
+    in_dialog::<adw::SwitchRow>(&w)[0].set_active(false);
+    spin_row(&w, "Width").set_value(50.0);
+    assert_eq!(spin_row(&w, "Height").value(), 150.0);
+    spin_row(&w, "Height").set_value(20.0);
+    assert_eq!(spin_row(&w, "Width").value(), 50.0);
+    respond(&w, "apply");
+    assert_eq!(w.status.label(), "50 × 20 · 100%");
+    act(&w, "win.undo");
+    assert_eq!(w.status.label(), "200 × 150 · 100%");
+
+    open_dialog(&w, "win.resize");
+    spin_row(&w, "Width").set_value(50.0);
+    respond(&w, "cancel");
+    assert_eq!(w.status.label(), "200 × 150 · 100%");
+}
+
+fn resizing_uses_the_chosen_quality() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two.png");
+    let mut two = Image::new(2, 2, Rgba::BLACK);
+    two.set(1, 0, Rgba::WHITE);
+    two.set(1, 1, Rgba::WHITE);
+    write_png(&path, &two);
+    let w = window();
+    w.open(&path);
+    for (choice, smooth) in [("Best Quality", true), ("Nearest Neighbor", false)] {
+        open_dialog(&w, "win.resize");
+        let quality = in_dialog::<adw::ComboRow>(&w).remove(0);
+        let names = quality.model().and_downcast::<gtk::StringList>().unwrap();
+        quality.set_selected((0..names.n_items()).find(|i| names.string(*i).unwrap() == choice).unwrap());
+        spin_row(&w, "Percentage").set_value(400.0);
+        respond(&w, "apply");
+        let p = pixel(&w, 3, 0);
+        assert_eq!(p != Rgba::BLACK && p != Rgba::WHITE, smooth, "{choice}: {p:?}");
+        act(&w, "win.undo");
+    }
+}
+
+fn impossible_sizes_cannot_be_applied() {
+    let w = window();
+    for action in ["win.resize", "win.canvas-size"] {
+        open_dialog(&w, action);
+        let dialog = alert(&w).unwrap();
+        assert!(dialog.is_response_enabled("apply"));
+        in_dialog::<adw::SwitchRow>(&w)[0].set_active(false);
+        spin_row(&w, "Width").set_value(30000.0);
+        spin_row(&w, "Height").set_value(30000.0);
+        assert!(!dialog.is_response_enabled("apply"));
+        spin_row(&w, "Height").set_value(30.0);
+        assert!(dialog.is_response_enabled("apply"));
+        respond(&w, "cancel");
+        settle();
+    }
+}
+
+fn canvas_size_adds_room_around_the_picture() {
+    let w = window();
+    w.secondary.set_rgba(&to_gdk(RED));
+    open_dialog(&w, "win.canvas-size");
+    spin_row(&w, "Width").set_value(900.0);
+    assert_eq!(spin_row(&w, "Height").value(), 600.0, "not in proportion");
+    let anchors = in_dialog::<gtk::CheckButton>(&w);
+    let anchor = |tip: &str| anchors.iter().find(|a| a.tooltip_text().as_deref() == Some(tip)).expect(tip);
+    assert!(anchor("Top Left").is_active());
+    assert_eq!(anchors.len(), 9);
+    anchor("Bottom Right").set_active(true);
+    spin_row(&w, "Height").set_value(610.0);
+    respond(&w, "apply");
+    assert_eq!(w.status.label(), "900 × 610 · 100%");
+    assert_eq!((pixel(&w, 99, 300), pixel(&w, 300, 9)), (RED, RED));
+    assert_eq!((pixel(&w, 100, 10), pixel(&w, 899, 609)), (Rgba::WHITE, Rgba::WHITE));
+}
+
+fn antialiasing_can_be_turned_off() {
+    let w = window();
+    w.primary.set_rgba(&to_gdk(RED));
+    w.width.set_value(3.0);
+    assert!(w.antialias.is_active());
+    for (tool, shown) in [(Tool::Brush, true), (Tool::Rectangle, false), (Tool::Pencil, false), (Tool::Line, true)] {
+        select_tool(&w, tool);
+        settle();
+        assert_eq!(w.antialias.is_mapped(), shown, "{}", tool.name());
+    }
+    stroke(&w, (10, 10), (20, 15), false);
+    let colors = |w: &PaintWindow| {
+        let mut colors = w.editor().doc.active_image().pixels().to_vec();
+        colors.sort_by_key(|c| (c.r, c.g, c.b, c.a));
+        colors.dedup();
+        colors.len()
+    };
+    assert!(colors(&w) > 2, "soft edges");
+    act(&w, "win.undo");
+    w.antialias.set_active(false);
+    stroke(&w, (10, 10), (20, 15), false);
+    assert_eq!(colors(&w), 2, "hard edges");
+}
+
+fn an_action_during_a_drag_ends_it() {
+    let w = window();
+    for tool in [Tool::Brush, Tool::RectangleSelect, Tool::MovePixels] {
+        select_tool(&w, tool);
+        let (a, b) = (at(&w, 10, 10), at(&w, 30, 30));
+        w.canvas_press(a.0, a.1, gdk::BUTTON_PRIMARY);
+        w.canvas_drag(a, (b.0 - a.0, b.1 - a.1));
+        act(&w, "win.rotate-clockwise");
+        let turned = w.editor().doc.active_image().clone();
+        w.canvas_drag(a, (0.0, 0.0));
+        w.canvas_release();
+        assert!(*w.editor().doc.active_image() == turned, "{}", tool.name());
+        act(&w, "win.undo");
     }
 }
 
@@ -842,6 +989,7 @@ fn posterize_dialog_applies_its_default() {
 fn save_and_open_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let w = window();
+    w.width.set_value(1.0);
     w.primary.set_rgba(&to_gdk(RED));
     stroke(&w, (1, 1), (1, 1), false);
     let path = dir.path().join("picture");
@@ -1098,6 +1246,12 @@ fn main() {
         ("selection_outline_is_drawn", selection_outline_is_drawn),
         ("selection_outline_follows_the_zoom", selection_outline_follows_the_zoom),
         ("menu_shows_the_editing_keys", menu_shows_the_editing_keys),
+        ("resizing_keeps_the_proportions", resizing_keeps_the_proportions),
+        ("resizing_uses_the_chosen_quality", resizing_uses_the_chosen_quality),
+        ("impossible_sizes_cannot_be_applied", impossible_sizes_cannot_be_applied),
+        ("canvas_size_adds_room_around_the_picture", canvas_size_adds_room_around_the_picture),
+        ("antialiasing_can_be_turned_off", antialiasing_can_be_turned_off),
+        ("an_action_during_a_drag_ends_it", an_action_during_a_drag_ends_it),
         ("combine_modes_have_names", combine_modes_have_names),
         ("icon_buttons_have_an_icon_action_and_tooltip", icon_buttons_have_an_icon_action_and_tooltip),
         ("stage_points_map_to_the_canvas", stage_points_map_to_the_canvas),

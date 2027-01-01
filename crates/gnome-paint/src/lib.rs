@@ -6,6 +6,7 @@ pub mod application;
 mod clipboard;
 pub mod file;
 mod resources;
+mod sizes;
 pub mod window;
 
 pub const APP_ID: &str = "io.github.dmdamen.GnomePaint";
