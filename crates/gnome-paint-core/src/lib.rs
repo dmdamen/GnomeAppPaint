@@ -13,6 +13,7 @@ pub mod piece;
 pub mod raster;
 pub mod resample;
 pub mod selection;
+pub mod text;
 pub mod view;
 
 pub use blend::BlendMode;
@@ -24,4 +25,5 @@ pub use image::{Image, is_size_allowed, proportional};
 pub use piece::Piece;
 pub use resample::Resampling;
 pub use selection::{CombineMode, Selection};
+pub use text::{Step, TextBuffer, TextLook};
 pub use view::View;

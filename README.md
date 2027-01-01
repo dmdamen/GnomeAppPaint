@@ -17,6 +17,9 @@ with GTK 4 and libadwaita.
   ellipse (outline, fill or both), antialiased if you like, paint bucket with
   tolerance, gradient (five types, colours or transparency), colour picker.
   Left button paints with the primary colour, right button with the secondary.
+- **Text:** click and type, in any font, size and alignment. Until Escape or
+  another change ends it, text can be edited, restyled, and moved by its handle
+  or the right button.
 - **Handles:** bend a new line into a curve (right button: Bézier), or change a
   new gradient. Enter finishes it, Escape takes it back.
 - **Shift** while dragging makes squares and circles, and turns lines and

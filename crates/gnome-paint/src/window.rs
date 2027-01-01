@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gnome_paint_core::raster::to_spot;
+use gnome_paint_core::raster::{Point, to_spot};
 use gnome_paint_core::{
-    BlendMode, CombineMode, Document, Editor, GradientKind, Image, Keys, Piece, Rgba, Selection, ShapeStyle, Tool,
-    View, adjust,
+    BlendMode, CombineMode, Document, Editor, GradientKind, Image, Keys, Piece, Rgba, Selection, ShapeStyle, Step,
+    TextBuffer, Tool, View, adjust,
 };
-use gtk::{cairo, gdk, gio, glib};
+use gtk::{cairo, gdk, gio, glib, pango};
 
 use crate::adjustments::ADJUSTMENTS;
 use crate::resources;
-use crate::{clipboard, file, sizes};
+use crate::{clipboard, file, lettering, sizes};
 
 /// Size of a new picture.
 pub const NEW_SIZE: (u32, u32) = (800, 600);
@@ -25,6 +25,9 @@ const SHAPE_STYLES: [(ShapeStyle, &str); 3] = [
     (ShapeStyle::Filled, "Filled"),
     (ShapeStyle::OutlineAndFill, "Outline and Fill"),
 ];
+
+const ALIGNMENTS: [(pango::Alignment, &str); 3] =
+    [(pango::Alignment::Left, "Left"), (pango::Alignment::Center, "Center"), (pango::Alignment::Right, "Right")];
 
 fn gradient_name(kind: GradientKind) -> &'static str {
     match kind {
@@ -84,6 +87,7 @@ fn tool_icon(tool: Tool) -> &'static str {
         Tool::Eraser => "gnome-paint-eraser-symbolic",
         Tool::CloneStamp => "gnome-paint-clone-stamp-symbolic",
         Tool::Recolor => "gnome-paint-recolor-symbolic",
+        Tool::Text => "gnome-paint-text-symbolic",
         Tool::Line => "gnome-paint-line-symbolic",
         Tool::Rectangle => "gnome-paint-rectangle-symbolic",
         Tool::RoundedRectangle => "gnome-paint-rounded-rectangle-symbolic",
@@ -189,6 +193,14 @@ pub struct Inner {
     /// Whether gradients change the transparency instead of the colors.
     pub gradient_alpha: gtk::CheckButton,
     gradient_option: gtk::Box,
+    pub font: gtk::FontDialogButton,
+    pub underline: gtk::ToggleButton,
+    pub strikethrough: gtk::ToggleButton,
+    pub alignment: gtk::DropDown,
+    text_option: gtk::Box,
+    /// Turns key presses into text, accents and the like included.
+    pub im: gtk::IMMulticontext,
+    pub canvas_keys: gtk::EventControllerKey,
     tolerance_option: gtk::Box,
     pub tolerance: gtk::SpinButton,
     pub layers: gtk::ListBox,
@@ -278,6 +290,22 @@ impl PaintWindow {
         let gradient_alpha = gtk::CheckButton::builder().label("Transparency").margin_end(12).build();
         gradient_alpha.set_tooltip_text(Some("Fade the picture out instead of painting colors"));
         options.append(&gradient_alpha);
+        let font = gtk::FontDialogButton::new(Some(gtk::FontDialog::new()));
+        font.set_font_desc(&pango::FontDescription::from_string("Sans 24"));
+        font.set_tooltip_text(Some("Font"));
+        let style_button = |icon: &str, tip: &str| {
+            gtk::ToggleButton::builder().icon_name(icon).tooltip_text(tip).css_classes(["flat"]).build()
+        };
+        let underline = style_button("format-text-underline-symbolic", "Underline");
+        let strikethrough = style_button("format-text-strikethrough-symbolic", "Strikethrough");
+        let alignment = gtk::DropDown::from_strings(&ALIGNMENTS.map(|(_, name)| name));
+        alignment.set_tooltip_text(Some("Alignment"));
+        let text_option = gtk::Box::builder().spacing(6).margin_end(12).build();
+        text_option.append(&font);
+        text_option.append(&underline);
+        text_option.append(&strikethrough);
+        text_option.append(&alignment);
+        options.append(&text_option);
         let tolerance_option = option("Tolerance %", tolerance.upcast_ref());
         let options_bar = gtk::ScrolledWindow::builder()
             .child(&options)
@@ -467,6 +495,13 @@ impl PaintWindow {
             gradient,
             gradient_alpha,
             gradient_option,
+            font,
+            underline,
+            strikethrough,
+            alignment,
+            text_option,
+            im: gtk::IMMulticontext::new(),
+            canvas_keys: gtk::EventControllerKey::new(),
             tolerance_option,
             tolerance,
             layers,
@@ -573,6 +608,17 @@ impl PaintWindow {
             }
         });
         self.add_action("paste", with.clone(), |this| {
+            let clipboard = this.window.clipboard();
+            let has_text = clipboard.formats().union_deserialize_types().contains_type(glib::Type::STRING);
+            if has_text && this.editor().text().is_some() {
+                let w = this.weak();
+                clipboard.read_text_async(gio::Cancellable::NONE, move |text| {
+                    if let (Some(inner), Ok(Some(text))) = (w.upgrade(), text) {
+                        PaintWindow(inner).canvas_type(&text);
+                    }
+                });
+                return;
+            }
             this.read_clipboard(|this, piece| this.paste(piece, PasteInto::Layer));
         });
         self.add_action("paste-new-layer", with.clone(), |this| {
@@ -628,6 +674,14 @@ impl PaintWindow {
         }
         let read = with.clone();
         self.width.connect_value_changed(move |_| read(&|this| this.read_settings()));
+        let read = with.clone();
+        self.font.connect_font_desc_notify(move |_| read(&|this| this.read_settings()));
+        for button in [&self.underline, &self.strikethrough] {
+            let read = with.clone();
+            button.connect_toggled(move |_| read(&|this| this.read_settings()));
+        }
+        let read = with.clone();
+        self.alignment.connect_selected_notify(move |_| read(&|this| this.read_settings()));
         let read = with.clone();
         self.gradient.connect_selected_notify(move |_| read(&|this| this.read_settings()));
         let read = with.clone();
@@ -687,7 +741,16 @@ impl PaintWindow {
         let leave = with.clone();
         pointer.connect_leave(move |_| leave(&|this| this.position.set_label("")));
         self.canvas.add_controller(pointer);
-        let keys = gtk::EventControllerKey::new();
+        let typed = with.clone();
+        self.im.connect_commit(move |_, text| typed(&|this| this.canvas_type(text)));
+        self.im.set_client_widget(Some(&self.canvas));
+        let focus = gtk::EventControllerFocus::new();
+        let im = self.im.clone();
+        focus.connect_enter(move |_| im.focus_in());
+        let im = self.im.clone();
+        focus.connect_leave(move |_| im.focus_out());
+        self.canvas.add_controller(focus);
+        let keys = self.canvas_keys.clone();
         let w = self.weak();
         keys.connect_key_pressed(move |_, key, _, held| {
             let moved = w.upgrade().is_some_and(|inner| PaintWindow(inner).canvas_key(key, held));
@@ -794,7 +857,10 @@ impl PaintWindow {
         self.shape_option.set_visible(tool.uses_shape_style());
         self.gradient_option.set_visible(tool == Tool::Gradient);
         self.gradient_alpha.set_visible(tool == Tool::Gradient);
+        self.text_option.set_visible(tool == Tool::Text);
         self.tolerance_option.set_visible(tool.uses_tolerance());
+        self.update_typing();
+        self.canvas.queue_draw();
     }
 
     /// Copies the tool settings from the widgets to the editor.
@@ -815,6 +881,7 @@ impl PaintWindow {
         let changed = e.update_figure();
         drop(e);
         if changed {
+            self.show_text();
             self.refresh_view();
         }
     }
@@ -891,6 +958,7 @@ impl PaintWindow {
     }
 
     fn refresh_view(&self) {
+        self.update_typing();
         self.refresh_thumbnails();
         let (size, title, status, opacity, blend, can) = {
             let s = self.state.borrow();
@@ -1003,7 +1071,8 @@ impl PaintWindow {
     pub fn canvas_motion(&self, x: f64, y: f64) {
         let (x, y) = self.to_image(x, y);
         self.update_handle_reach();
-        let cursor = if self.editor().handle_at((x, y)).is_some() { "grab" } else { "crosshair" };
+        let idle = if self.editor().tool == Tool::Text { "text" } else { "crosshair" };
+        let cursor = if self.editor().handle_at((x, y)).is_some() { "grab" } else { idle };
         self.canvas.set_cursor_from_name(Some(cursor));
         let inside = self.editor().doc.active_image().get(x, y).is_some();
         self.position.set_label(&if inside { format!("{x}, {y}") } else { String::new() });
@@ -1024,6 +1093,12 @@ impl PaintWindow {
         self.canvas.grab_focus();
         self.update_handle_reach();
         let p = self.to_image(x, y);
+        if button == gdk::BUTTON_PRIMARY
+            && let Some(index) = self.text_index_at(p)
+        {
+            self.edit_text(|t| t.set_cursor(index));
+            return;
+        }
         let (tool, no_source) = {
             let mut e = self.editor_mut();
             e.press_with(p, button == gdk::BUTTON_SECONDARY, keys);
@@ -1035,6 +1110,8 @@ impl PaintWindow {
             Tool::CloneStamp if no_source => self.toast("Ctrl+click first to choose where to copy from"),
             _ => {}
         }
+        self.show_text();
+        self.update_typing();
         self.canvas.queue_draw();
     }
 
@@ -1049,6 +1126,7 @@ impl PaintWindow {
         self.last_drag.set(Some((start, offset)));
         let p = self.to_image(start.0 + offset.0, start.1 + offset.1);
         self.editor_mut().drag_with(p, held.contains(gdk::ModifierType::SHIFT_MASK));
+        self.show_text();
         self.canvas.queue_draw();
     }
 
@@ -1065,11 +1143,104 @@ impl PaintWindow {
         self.refresh_view();
     }
 
+    // Text ----------------------------------------------------------------------
+
+    fn text_style(&self) -> lettering::Style {
+        lettering::Style {
+            font: self.font.font_desc().unwrap_or_default(),
+            underline: self.underline.is_active(),
+            strikethrough: self.strikethrough.is_active(),
+            alignment: ALIGNMENTS[self.alignment.selected() as usize % ALIGNMENTS.len()].0,
+            antialias: self.antialias.is_active(),
+        }
+    }
+
+    /// Lays out the text being typed, if any, and shows it in the picture.
+    fn show_text(&self) {
+        let look = {
+            let e = self.editor();
+            let (Some(text), Some(at)) = (e.text(), e.text_at()) else { return };
+            lettering::look(text, &self.text_style(), at, (e.doc.width(), e.doc.height()))
+        };
+        self.update_handle_reach();
+        self.editor_mut().show_text(look);
+    }
+
+    /// Key presses go to the input method only while text is being typed.
+    fn update_typing(&self) {
+        let context = self.editor().text().map(|_| self.im.clone().upcast::<gtk::IMContext>());
+        if self.canvas_keys.im_context() != context {
+            self.im.reset();
+            self.canvas_keys.set_im_context(context.as_ref());
+        }
+    }
+
+    /// Changes the text being typed; returns whether there is one.
+    fn edit_text(&self, f: impl FnOnce(&mut TextBuffer)) -> bool {
+        let found = self.editor_mut().edit_text(f);
+        if found {
+            self.show_text();
+            self.refresh_view();
+        }
+        found
+    }
+
+    /// Adds `text` to the text being typed, if any.
+    pub fn canvas_type(&self, text: &str) {
+        self.edit_text(|t| t.insert(text));
+    }
+
+    /// The place in the text that a click at pixel `p` means: one on the text
+    /// or close to it, but not on its handle.
+    fn text_index_at(&self, p: Point) -> Option<usize> {
+        let e = self.editor();
+        let look = e.text_look()?;
+        let near = look.caret.1 / 2;
+        let (from, to) = look.bounds;
+        let inside = (from.0 - near..to.0 + near).contains(&p.0) && (from.1 - near..to.1 + near).contains(&p.1);
+        if !inside || e.handle_at(p).is_some() {
+            return None;
+        }
+        Some(lettering::index_at(e.text()?, &self.text_style(), e.text_at()?, p))
+    }
+
+    /// A key pressed while typing; returns whether it was used. Letters come
+    /// through the input method instead.
+    fn text_key(&self, key: gdk::Key, held: gdk::ModifierType) -> bool {
+        if held.contains(gdk::ModifierType::ALT_MASK) {
+            return false;
+        }
+        let ctrl = held.contains(gdk::ModifierType::CONTROL_MASK);
+        let step = if ctrl { Step::Word } else { Step::Char };
+        match key {
+            gdk::Key::Left => self.edit_text(|t| t.left(step)),
+            gdk::Key::Right => self.edit_text(|t| t.right(step)),
+            gdk::Key::Home => self.edit_text(|t| t.home(ctrl)),
+            gdk::Key::End => self.edit_text(|t| t.end(ctrl)),
+            gdk::Key::Up | gdk::Key::Down => {
+                let style = self.text_style();
+                self.edit_text(|t| t.set_cursor(lettering::index_beside(t, &style, key == gdk::Key::Down)))
+            }
+            gdk::Key::BackSpace => self.edit_text(|t| t.backspace(step)),
+            gdk::Key::Delete => self.edit_text(|t| t.delete(step)),
+            gdk::Key::Return | gdk::Key::KP_Enter => self.edit_text(|t| t.insert("\n")),
+            gdk::Key::Escape => {
+                self.editor_mut().finish_figure();
+                self.refresh_view();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A key pressed on the canvas. The arrows move what is selected with the
     /// move tools: one pixel, or ten with Ctrl. Enter finishes a line or
-    /// gradient that has handles and Escape takes it back. Returns whether the
-    /// key was used.
+    /// gradient that has handles and Escape takes it back. While typing text,
+    /// keys edit that. Returns whether the key was used.
     pub fn canvas_key(&self, key: gdk::Key, held: gdk::ModifierType) -> bool {
+        if self.editor().text().is_some() {
+            return self.text_key(key, held);
+        }
         let (dx, dy) = match key {
             gdk::Key::Left => (-1, 0),
             gdk::Key::Right => (1, 0),
@@ -1182,6 +1353,10 @@ impl PaintWindow {
         let _ = paint_picture(cr, &picture, (ox, oy), (cw, ch), s.view.zoom);
         if let Some(selection) = s.editor.doc.selection() {
             let _ = paint_outline(cr, selection, (ox, oy), (cw, ch), s.view.zoom);
+        }
+        if let Some(((x, y), height)) = s.editor.text_look().map(|look| look.caret) {
+            let on_screen = |origin: f64, v: i32| (origin + f64::from(v) * s.view.zoom).round();
+            let _ = paint_caret(cr, (on_screen(ox, x), on_screen(oy, y)), f64::from(height) * s.view.zoom);
         }
         let source = s.editor.clone_source().filter(|_| s.editor.tool == Tool::CloneStamp).map(to_spot);
         for (x, y) in s.editor.handles().iter().copied().chain(source) {
@@ -1405,6 +1580,16 @@ fn main_menu() -> gio::Menu {
     );
     menu.append_section(None, &section(&[("Actual _Size", "win.zoom-reset")]));
     menu
+}
+
+/// Draws the text cursor: black between white, to show on any picture.
+fn paint_caret(cr: &cairo::Context, (x, y): (f64, f64), height: f64) -> Result<(), cairo::Error> {
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    cr.rectangle(x - 1.0, y, 3.0, height);
+    cr.fill()?;
+    cr.set_source_rgb(0.0, 0.0, 0.0);
+    cr.rectangle(x, y, 1.0, height);
+    cr.fill()
 }
 
 /// Draws a handle: white with a dark edge, to show on any picture.

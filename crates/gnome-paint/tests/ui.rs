@@ -935,6 +935,279 @@ fn clone_stamp_with_a_source_says_nothing() {
     assert!(!toasted(&w, "Ctrl+click first to choose where to copy from"));
 }
 
+/// Types as the input method does.
+fn type_text(w: &PaintWindow, text: &str) {
+    w.im.emit_by_name::<()>("commit", &[&text]);
+}
+
+fn press_key(w: &PaintWindow, key: gdk::Key, held: gdk::ModifierType) {
+    assert!(w.canvas_key(key, held), "{key:?} is used");
+}
+
+/// A window with an empty red text at (200, 200).
+fn writing() -> PaintWindow {
+    let w = window();
+    w.primary.set_rgba(&to_gdk(RED));
+    w.font.set_font_desc(&gtk::pango::FontDescription::from_string("Noto Sans 24"));
+    select_tool(&w, Tool::Text);
+    stroke(&w, (200, 200), (200, 200), false);
+    w
+}
+
+fn typed(w: &PaintWindow) -> String {
+    let e = w.editor();
+    let text = e.text().expect("a text");
+    format!("{}|{}", &text.text()[..text.cursor()], &text.text()[text.cursor()..])
+}
+
+/// The box around everything that is not white: left, top, right, bottom.
+fn inked(w: &PaintWindow) -> Option<(i32, i32, i32, i32)> {
+    let e = w.editor();
+    let image = e.doc.active_image();
+    let width = image.width() as usize;
+    let ink = image.pixels().iter().enumerate().filter(|(_, p)| **p != Rgba::WHITE);
+    let points: Vec<_> = ink.map(|(i, _)| ((i % width) as i32, (i / width) as i32)).collect();
+    let (xs, ys) = (points.iter().map(|p| p.0), points.iter().map(|p| p.1));
+    Some((xs.clone().min()?, ys.clone().min()?, xs.max()?, ys.max()?))
+}
+
+fn typing_text() {
+    let w = writing();
+    assert!(!w.is_action_enabled("undo"));
+    type_text(&w, "H");
+    type_text(&w, "é");
+    assert_eq!(typed(&w), "Hé|");
+    let (left, top, right, bottom) = inked(&w).unwrap();
+    assert!((200..206).contains(&left) && (220..260).contains(&right), "{left} to {right}");
+    assert!(top < 200 && bottom > 200 && bottom - top < 40, "{top} to {bottom}");
+    assert!(w.editor().doc.active_image().pixels().contains(&RED));
+    assert!(w.is_action_enabled("undo"));
+    let before = w.editor().doc.active_image().clone();
+    press_key(&w, gdk::Key::Escape, gdk::ModifierType::empty());
+    assert!(w.editor().text().is_none());
+    assert!(*w.editor().doc.active_image() == before, "the text stays");
+    type_text(&w, "more");
+    assert!(*w.editor().doc.active_image() == before);
+    act(&w, "win.undo");
+    assert_eq!(inked(&w), None);
+}
+
+fn keys_in_text() {
+    let w = writing();
+    let (none, ctrl) = (gdk::ModifierType::empty(), gdk::ModifierType::CONTROL_MASK);
+    type_text(&w, "one two");
+    press_key(&w, gdk::Key::Return, none);
+    type_text(&w, "six");
+    press_key(&w, gdk::Key::KP_Enter, none);
+    assert_eq!(typed(&w), "one two\nsix\n|");
+    for (key, held, expected) in [
+        (gdk::Key::BackSpace, none, "one two\nsix|"),
+        (gdk::Key::Left, none, "one two\nsi|x"),
+        (gdk::Key::Right, none, "one two\nsix|"),
+        (gdk::Key::Left, ctrl, "one two\n|six"),
+        (gdk::Key::Right, ctrl, "one two\nsix|"),
+        (gdk::Key::Home, none, "one two\n|six"),
+        (gdk::Key::Up, none, "|one two\nsix"),
+        (gdk::Key::Up, none, "|one two\nsix"),
+        (gdk::Key::End, none, "one two|\nsix"),
+        (gdk::Key::Down, none, "one two\nsix|"),
+        (gdk::Key::Down, none, "one two\nsix|"),
+        (gdk::Key::Home, ctrl, "|one two\nsix"),
+        (gdk::Key::Delete, none, "|ne two\nsix"),
+        (gdk::Key::Delete, ctrl, "| two\nsix"),
+        (gdk::Key::End, ctrl, " two\nsix|"),
+        (gdk::Key::BackSpace, ctrl, " two\n|"),
+    ] {
+        press_key(&w, key, held);
+        assert_eq!(typed(&w), expected, "after {key:?}");
+    }
+    assert!(!w.canvas_key(gdk::Key::Left, gdk::ModifierType::ALT_MASK));
+    assert!(!w.canvas_key(gdk::Key::F5, none));
+    assert_eq!(typed(&w), " two\n|");
+}
+
+fn text_options() {
+    let w = writing();
+    for (tool, shown) in [(Tool::Brush, false), (Tool::Text, true)] {
+        select_tool(&w, tool);
+        settle();
+        assert_eq!((w.font.is_mapped(), w.alignment.is_mapped()), (shown, shown), "{}", tool.name());
+    }
+    type_text(&w, "HHHH");
+    let normal = inked(&w).unwrap();
+    let width = normal.2 - normal.0;
+    w.alignment.set_selected(1);
+    let centered = inked(&w).unwrap();
+    assert!((centered.0 + centered.2 - 400).abs() <= 4, "{centered:?}");
+    w.alignment.set_selected(2);
+    let right = inked(&w).unwrap();
+    assert!((190..=200).contains(&right.2), "{right:?}");
+    w.alignment.set_selected(0);
+    assert_eq!(inked(&w), Some(normal));
+    w.underline.set_active(true);
+    assert!(inked(&w).unwrap().3 > normal.3);
+    w.underline.set_active(false);
+    let middle = |w: &PaintWindow| {
+        let e = w.editor();
+        e.doc.active_image().pixels().iter().filter(|p| **p == RED).count()
+    };
+    let before = middle(&w);
+    w.strikethrough.set_active(true);
+    assert!(middle(&w) > before);
+    assert_eq!(inked(&w).unwrap().3, normal.3, "through it, not under it");
+    w.strikethrough.set_active(false);
+    w.font.set_font_desc(&gtk::pango::FontDescription::from_string("Noto Sans 48"));
+    let large = inked(&w).unwrap();
+    assert!((large.2 - large.0 - 2 * width).abs() < 8, "{large:?}");
+    // Curves, unlike the strokes of an H, need soft edges.
+    type_text(&w, "O");
+    let soft = |w: &PaintWindow| {
+        let e = w.editor();
+        e.doc.active_image().pixels().iter().any(|p| *p != RED && *p != Rgba::WHITE)
+    };
+    assert!(soft(&w));
+    w.antialias.set_active(false);
+    assert!(!soft(&w) && inked(&w).is_some());
+    w.primary.set_rgba(&to_gdk(Rgba::BLACK));
+    assert!(!w.editor().doc.active_image().pixels().contains(&RED));
+}
+
+fn clicking_in_text_moves_the_cursor() {
+    let w = writing();
+    type_text(&w, "HHHH\nHHHH");
+    let (left, top, right, bottom) = inked(&w).unwrap();
+    for (p, expected) in [
+        ((left + 1, top + 5), "|HHHH\nHHHH"),
+        ((right, top + 5), "HHHH|\nHHHH"),
+        (((left + right) / 2, bottom - 5), "HHHH\nHH|HH"),
+        // A little beside it still counts.
+        ((right + 10, bottom), "HHHH\nHHHH|"),
+    ] {
+        stroke(&w, p, p, false);
+        assert_eq!(typed(&w), expected, "at {p:?}");
+    }
+    stroke(&w, (500, 400), (500, 400), false);
+    assert_eq!(typed(&w), "|");
+    type_text(&w, "x");
+    assert_eq!(inked(&w).unwrap().0, left, "the first text stays");
+}
+
+fn clicking_near_text_counts_up_to_half_a_line() {
+    let w = writing();
+    type_text(&w, "HHHH\nHHHH");
+    let (from, to, near) = {
+        let e = w.editor();
+        let look = e.text_look().unwrap();
+        (look.bounds.0, look.bounds.1, look.caret.1 / 2)
+    };
+    assert!(near > 10);
+    let (x, y) = ((from.0 + to.0) / 2, (from.1 + to.1) / 2);
+    let edges = [
+        ((from.0 - near, y), (-1, 0)),
+        ((to.0 + near - 1, y), (1, 0)),
+        ((x, from.1 - near), (0, -1)),
+        ((x, to.1 + near - 1), (0, 1)),
+    ];
+    for (p, out) in edges {
+        stroke(&w, p, p, false);
+        assert_ne!(typed(&w), "|", "at {p:?}");
+        let p = (p.0 + out.0, p.1 + out.1);
+        stroke(&w, p, p, false);
+        assert_eq!(typed(&w), "|", "at {p:?}");
+        act(&w, "win.undo");
+        stroke(&w, (200, 200), (200, 200), false);
+        type_text(&w, "HHHH\nHHHH");
+    }
+}
+
+fn text_moves_on_the_canvas() {
+    let w = writing();
+    type_text(&w, "HH");
+    let (left, top, right, bottom) = inked(&w).unwrap();
+    stroke(&w, (600, 500), (650, 400), true);
+    assert_eq!(inked(&w), Some((left + 50, top - 100, right + 50, bottom - 100)));
+    let handle = w.editor().handles()[0];
+    let handle = (handle.0 as i32, handle.1 as i32);
+    stroke(&w, handle, (handle.0 - 50, handle.1 + 100), false);
+    assert_eq!(inked(&w), Some((left, top, right, bottom)));
+    type_text(&w, "H");
+    assert_eq!(typed(&w), "HHH|");
+    // What is pushed out of the picture comes back.
+    stroke(&w, (600, 500), (600, -500), true);
+    assert_eq!(inked(&w), None);
+    stroke(&w, (600, 100), (600, 1100), true);
+    assert_eq!(inked(&w).unwrap().1, top);
+}
+
+fn pasting_into_text() {
+    let w = writing();
+    w.window.clipboard().set_text("two\nlines");
+    act(&w, "win.paste");
+    wait_until("the text is pasted", || typed(&w) == "two\nlines|");
+    // A picture is still pasted as a picture.
+    foreign_copy(&w, &Image::new(3, 2, RED));
+    act(&w, "win.paste");
+    wait_until("the picture is pasted", || selected_bounds(&w).is_some());
+    assert!(w.editor().text().is_none());
+}
+
+fn text_cursor_is_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("red.png");
+    write_png(&path, &Image::new(60, 60, RED));
+    let w = window();
+    w.open(&path);
+    settle();
+    w.font.set_font_desc(&gtk::pango::FontDescription::from_string("Noto Sans 12"));
+    select_tool(&w, Tool::Text);
+    let p = at(&w, 20, 30);
+    w.canvas_motion(p.0, p.1);
+    assert_eq!(w.canvas.cursor().and_then(|c| c.name()).unwrap(), "text");
+    stroke(&w, (20, 30), (20, 30), false);
+    // The picture starts at (5, 5); the first line is around where was clicked.
+    let mut s = render(&w, 70);
+    let mut row = |y| (23..28).map(|x| surface_pixel(&mut s, x, y)).collect::<Vec<_>>();
+    let (red, black, white) = (0xFFFF_0000, 0xFF00_0000, 0xFFFF_FFFF);
+    assert_eq!(row(35), [red, white, black, white, red]);
+    assert_eq!((row(18), row(52)), (vec![red; 5], vec![red; 5]), "no higher than a line");
+    press_key(&w, gdk::Key::Escape, gdk::ModifierType::empty());
+    let mut s = render(&w, 70);
+    assert_eq!(surface_pixel(&mut s, 25, 35), red);
+}
+
+fn text_cursor_follows_the_zoom() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("red.png");
+    write_png(&path, &Image::new(60, 60, RED));
+    let w = window();
+    w.open(&path);
+    settle();
+    w.font.set_font_desc(&gtk::pango::FontDescription::from_string("Noto Sans 12"));
+    select_tool(&w, Tool::Text);
+    stroke(&w, (20, 30), (20, 30), false);
+    act(&w, "win.zoom-in");
+    act(&w, "win.zoom-in");
+    assert_eq!(w.view().zoom, 2.0);
+    let ((x, y), height) = w.editor().text_look().unwrap().caret;
+    let (x, y, height) = (x as usize, y as usize, height as usize);
+    // The picture is 120 pixels now and starts at (20, 20).
+    let mut s = render(&w, 160);
+    let black: Vec<_> = (0..160).filter(|y| surface_pixel(&mut s, 20 + 2 * x, *y) == 0xFF00_0000).collect();
+    assert_eq!(black, (20 + 2 * y..20 + 2 * (y + height)).collect::<Vec<_>>());
+}
+
+fn keys_type_only_while_there_is_text() {
+    let w = writing();
+    let context = |w: &PaintWindow| w.canvas_keys.im_context().is_some();
+    assert!(context(&w));
+    select_tool(&w, Tool::Brush);
+    assert!(!context(&w));
+    select_tool(&w, Tool::Text);
+    assert!(context(&w));
+    press_key(&w, gdk::Key::Escape, gdk::ModifierType::empty());
+    assert!(!context(&w));
+}
+
 fn recolor_picks_colors_with_ctrl() {
     let w = window();
     w.primary.set_rgba(&to_gdk(RED));
@@ -1482,6 +1755,16 @@ fn main() {
         ("shift_makes_squares_even_halfway", shift_makes_squares_even_halfway),
         ("clone_stamp_on_the_canvas", clone_stamp_on_the_canvas),
         ("clone_stamp_with_a_source_says_nothing", clone_stamp_with_a_source_says_nothing),
+        ("typing_text", typing_text),
+        ("keys_in_text", keys_in_text),
+        ("text_options", text_options),
+        ("clicking_in_text_moves_the_cursor", clicking_in_text_moves_the_cursor),
+        ("text_moves_on_the_canvas", text_moves_on_the_canvas),
+        ("pasting_into_text", pasting_into_text),
+        ("clicking_near_text_counts_up_to_half_a_line", clicking_near_text_counts_up_to_half_a_line),
+        ("text_cursor_follows_the_zoom", text_cursor_follows_the_zoom),
+        ("text_cursor_is_drawn", text_cursor_is_drawn),
+        ("keys_type_only_while_there_is_text", keys_type_only_while_there_is_text),
         ("recolor_picks_colors_with_ctrl", recolor_picks_colors_with_ctrl),
         ("combine_modes_have_names", combine_modes_have_names),
         ("icon_buttons_have_an_icon_action_and_tooltip", icon_buttons_have_an_icon_action_and_tooltip),

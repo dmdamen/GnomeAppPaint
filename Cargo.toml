@@ -11,6 +11,7 @@ license = "GPL-2.0-only"
 gnome-paint-core = { path = "crates/gnome-paint-core" }
 tempfile = "3"
 gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }
+pangocairo = "0.21"
 adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
 
 # Painting loops over every pixel; keep debug builds (and the tests) usable.

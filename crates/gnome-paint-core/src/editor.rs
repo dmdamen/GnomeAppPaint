@@ -7,6 +7,7 @@ use crate::gradient::{self, GradientKind};
 use crate::image::Image;
 use crate::raster::{self, Point, Shape, Spot, to_spot};
 use crate::selection::{CombineMode, Selection};
+use crate::text::{TextBuffer, TextLook};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -21,6 +22,7 @@ pub enum Tool {
     Eraser,
     CloneStamp,
     Recolor,
+    Text,
     Line,
     Rectangle,
     RoundedRectangle,
@@ -31,7 +33,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 18] = [
+    pub const ALL: [Tool; 19] = [
         Tool::RectangleSelect,
         Tool::EllipseSelect,
         Tool::Lasso,
@@ -43,6 +45,7 @@ impl Tool {
         Tool::Eraser,
         Tool::CloneStamp,
         Tool::Recolor,
+        Tool::Text,
         Tool::Line,
         Tool::Rectangle,
         Tool::RoundedRectangle,
@@ -60,7 +63,7 @@ impl Tool {
 
     /// Whether this tool can draw soft edges. Rectangles lie on whole pixels.
     pub fn uses_antialias(self) -> bool {
-        self.uses_width() && self != Tool::Rectangle
+        self == Tool::Text || self.uses_width() && self != Tool::Rectangle
     }
 
     pub fn uses_shape_style(self) -> bool {
@@ -94,6 +97,7 @@ impl Tool {
             Tool::Eraser => "Eraser",
             Tool::CloneStamp => "Clone Stamp",
             Tool::Recolor => "Recolor",
+            Tool::Text => "Text",
             Tool::Line => "Line / Curve",
             Tool::Rectangle => "Rectangle",
             Tool::RoundedRectangle => "Rounded Rectangle",
@@ -225,6 +229,25 @@ struct Figure {
     changes: u64,
 }
 
+/// Text being typed. Like a [`Figure`], it ends when something else happens
+/// to the picture.
+struct Writing {
+    /// The active layer without it.
+    base: Image,
+    /// Where it was clicked: text starts there, or ends, or has its middle.
+    at: Point,
+    buffer: TextBuffer,
+    look: TextLook,
+    /// By which it can be moved.
+    handle: [Spot; 1],
+    /// While it is moved: where the pointer and the text started.
+    held: Option<(Point, Point)>,
+    /// Whether it has its undo step, which comes with the first letter.
+    recorded: bool,
+    /// [`Document::changes`] when it was drawn.
+    changes: u64,
+}
+
 pub struct Editor {
     pub doc: Document,
     pub tool: Tool,
@@ -245,6 +268,7 @@ pub struct Editor {
     /// From how far a press still takes a handle, in image pixels.
     pub handle_reach: f64,
     figure: Option<Figure>,
+    writing: Option<Writing>,
     clone_source: Option<CloneSource>,
     stroke: Option<Stroke>,
     selecting: Option<Selecting>,
@@ -267,6 +291,7 @@ impl Editor {
             gradient_alpha: false,
             handle_reach: 8.0,
             figure: None,
+            writing: None,
             clone_source: None,
             stroke: None,
             selecting: None,
@@ -291,6 +316,7 @@ impl Editor {
         let (color, other) = if secondary { (self.secondary, self.primary) } else { (self.primary, self.secondary) };
         match self.tool {
             Tool::Line | Tool::Gradient => self.press_figure(p, secondary),
+            Tool::Text => self.press_text(p, secondary),
             Tool::Picker => {
                 if let Some(c) = self.doc.active_image().get(p.0, p.1) {
                     *(if secondary { &mut self.secondary } else { &mut self.primary }) = c;
@@ -367,6 +393,9 @@ impl Editor {
             self.draw(to);
         } else {
             self.drag_figure(to_spot(p), constrained);
+            if let Some(Writing { at, held: Some((pointer, start)), .. }) = &mut self.writing {
+                *at = (start.0 + p.0 - pointer.0, start.1 + p.1 - pointer.1);
+            }
         }
     }
 
@@ -378,6 +407,9 @@ impl Editor {
         }
         self.moving = None;
         self.stroke = None;
+        if let Some(writing) = &mut self.writing {
+            writing.held = None;
+        }
         if let Some(figure) = &mut self.figure {
             figure.hold = Hold::Nothing;
             // Nobody could tell the handles of a dot apart.
@@ -390,7 +422,7 @@ impl Editor {
     /// Another picture, to start with afresh.
     pub fn set_document(&mut self, doc: Document) {
         self.release();
-        self.figure = None;
+        self.finish_figure();
         self.clone_source = None;
         self.doc = doc;
     }
@@ -416,6 +448,9 @@ impl Editor {
 
     /// Where the handles are that can be dragged now.
     pub fn handles(&self) -> &[Spot] {
+        if let Some(writing) = self.current_writing() {
+            return if writing.held.is_none() { &writing.handle } else { &[] };
+        }
         self.current_figure().filter(|f| f.hold == Hold::Nothing).map_or(&[], |f| &f.points)
     }
 
@@ -484,6 +519,10 @@ impl Editor {
     /// Draws the figure again, with the settings as they are now. Returns
     /// whether there is one.
     pub fn update_figure(&mut self) -> bool {
+        if self.current_writing().is_some() {
+            self.paint_text();
+            return true;
+        }
         if self.current_figure().is_none() {
             return false;
         }
@@ -499,9 +538,10 @@ impl Editor {
         true
     }
 
-    /// Leaves the figure as it is, without its handles.
+    /// Leaves the figure or text as it is, without its handles.
     pub fn finish_figure(&mut self) {
         self.figure = None;
+        self.writing = None;
     }
 
     /// Takes the figure back. Returns whether there was one.
@@ -512,6 +552,93 @@ impl Editor {
             self.figure = None;
         }
         found
+    }
+
+    // Text ----------------------------------------------------------------------
+
+    /// The text, if it can still be changed.
+    fn current_writing(&self) -> Option<&Writing> {
+        self.writing.as_ref().filter(|w| self.tool == Tool::Text && w.changes == self.doc.changes())
+    }
+
+    /// The text being typed.
+    pub fn text(&self) -> Option<&TextBuffer> {
+        self.current_writing().map(|w| &w.buffer)
+    }
+
+    /// The place the text being typed is aligned to.
+    pub fn text_at(&self) -> Option<Point> {
+        self.current_writing().map(|w| w.at)
+    }
+
+    /// What [`Editor::show_text`] got last.
+    pub fn text_look(&self) -> Option<&TextLook> {
+        self.current_writing().map(|w| &w.look)
+    }
+
+    fn press_text(&mut self, p: Point, secondary: bool) {
+        let on_handle = self.handle_at(p).is_some();
+        if (secondary || on_handle)
+            && self.current_writing().is_some()
+            && let Some(writing) = &mut self.writing
+        {
+            writing.held = Some((p, writing.at));
+        } else if !secondary {
+            self.writing = Some(Writing {
+                base: self.doc.active_image().clone(),
+                at: p,
+                buffer: TextBuffer::default(),
+                look: TextLook::default(),
+                handle: [to_spot(p)],
+                held: None,
+                recorded: false,
+                changes: self.doc.changes(),
+            });
+        }
+    }
+
+    /// Changes the text being typed with `f`; returns whether there is one.
+    /// What it looks like now is for [`Editor::show_text`] to tell.
+    pub fn edit_text(&mut self, f: impl FnOnce(&mut TextBuffer)) -> bool {
+        if self.current_writing().is_none() {
+            return false;
+        }
+        let Some(writing) = &mut self.writing else { return false };
+        f(&mut writing.buffer);
+        if !writing.recorded && !writing.buffer.text().is_empty() {
+            self.doc.checkpoint();
+            writing.recorded = true;
+            writing.changes = self.doc.changes();
+        }
+        true
+    }
+
+    /// Draws the text being typed, which looks like this.
+    pub fn show_text(&mut self, look: TextLook) {
+        if self.current_writing().is_none() {
+            return;
+        }
+        let inside = |v: i32, size: u32| (f64::from(v) + self.handle_reach).clamp(0.0, f64::from(size - 1));
+        let corner = look.bounds.1;
+        let handle = [(inside(corner.0, self.doc.width()), inside(corner.1, self.doc.height()))];
+        if let Some(writing) = &mut self.writing {
+            writing.handle = handle;
+            writing.look = look;
+        }
+        self.paint_text();
+    }
+
+    fn paint_text(&mut self) {
+        let Some(writing) = &self.writing else { return };
+        let (image, selection) = self.doc.paintable();
+        *image = writing.base.clone();
+        for ((x, y), covered) in &writing.look.pixels {
+            let Some(i) = image.index(*x, *y) else { continue };
+            if selection.is_none_or(|s| s.mask()[i]) {
+                let pixel = &mut image.pixels_mut()[i];
+                *pixel = self.primary.with_opacity(*covered).over(*pixel);
+            }
+        }
     }
 
     fn paint_path(&mut self, figure: &Figure, color: Rgba) {
@@ -765,6 +892,7 @@ mod tests {
                 "Eraser",
                 "Clone Stamp",
                 "Recolor",
+                "Text",
                 "Line / Curve",
                 "Rectangle",
                 "Rounded Rectangle",
@@ -998,6 +1126,7 @@ mod tests {
                 Tool::Eraser,
                 Tool::CloneStamp,
                 Tool::Recolor,
+                Tool::Text,
                 Tool::Line,
                 Tool::RoundedRectangle,
                 Tool::Ellipse
@@ -1734,5 +1863,130 @@ mod tests {
         drag(&mut e, &[(20, 2)], true, CTRL);
         assert_eq!((e.primary, e.secondary), (Rgba { a: 128, ..green }, Rgba { a: 255, ..green }));
         assert_eq!(e.doc.undo_steps(), 0);
+    }
+
+    /// Draws the text as one pixel for each character, in a row from its place.
+    fn lay_out(e: &mut Editor) {
+        let (at, n) = (e.text_at().unwrap(), e.text().unwrap().text().len() as i32);
+        let pixels = (0..n).map(|i| ((at.0 + i, at.1), 255)).collect();
+        e.show_text(TextLook { pixels, bounds: (at, (at.0 + n, at.1 + 1)), caret: (at, 1) });
+    }
+
+    fn type_in(e: &mut Editor, text: &str) {
+        assert!(e.edit_text(|t| t.insert(text)));
+        lay_out(e);
+    }
+
+    /// An editor in which "abc" was typed at (1, 2), its handle at (5, 4).
+    fn writing() -> Editor {
+        let mut e = editor(Tool::Text);
+        e.handle_reach = 1.0;
+        drag(&mut e, &[(1, 2)], false, PLAIN);
+        type_in(&mut e, "abc");
+        e
+    }
+
+    #[test]
+    fn text_is_one_undo_step_from_its_first_letter() {
+        let mut e = editor(Tool::Text);
+        assert!(e.text().is_none() && !e.edit_text(|t| t.insert("a")));
+        drag(&mut e, &[(1, 2)], false, PLAIN);
+        lay_out(&mut e);
+        assert!(e.edit_text(|t| t.left(crate::text::Step::Char)));
+        assert_eq!((e.text().unwrap().text(), e.text_at(), e.doc.undo_steps()), ("", Some((1, 2)), 0));
+        type_in(&mut e, "a");
+        type_in(&mut e, "bc");
+        assert_eq!((reds(&e), e.doc.undo_steps()), (vec![(1, 2), (2, 2), (3, 2)], 1));
+        assert_eq!(e.text_look().unwrap().bounds, ((1, 2), (4, 3)));
+        e.edit_text(|t| t.backspace(crate::text::Step::Word));
+        lay_out(&mut e);
+        assert_eq!((count(&e, RED), e.doc.undo_steps()), (0, 1));
+        type_in(&mut e, "d");
+        e.doc.undo();
+        assert!(e.text().is_none() && e.text_look().is_none() && e.handles().is_empty());
+        assert_eq!(count(&e, Rgba::WHITE), 64);
+    }
+
+    #[test]
+    fn text_moves_by_its_handle_or_the_right_button() {
+        let mut e = writing();
+        assert_eq!(e.handles(), [(5.0, 4.0)]);
+        e.press((5, 4), false);
+        assert!(e.handles().is_empty());
+        e.drag((6, 5));
+        e.drag((5, 7));
+        assert_eq!(e.text_at(), Some((1, 5)));
+        e.release();
+        lay_out(&mut e);
+        assert_eq!(reds(&e), [(1, 5), (2, 5), (3, 5)]);
+        drag(&mut e, &[(0, 0), (-3, 1)], true, PLAIN);
+        assert_eq!(e.text_at(), Some((-2, 6)));
+        lay_out(&mut e);
+        assert_eq!(reds(&e), [(0, 6)]);
+        e.drag((7, 7));
+        assert_eq!((e.text_at(), e.doc.undo_steps()), (Some((-2, 6)), 1), "let go");
+    }
+
+    #[test]
+    fn the_handle_of_text_stays_in_the_picture() {
+        let mut e = editor(Tool::Text);
+        for (at, handle) in [((7, 7), (7.0, 7.0)), ((-9, -9), (0.0, 0.0))] {
+            drag(&mut e, &[at], false, PLAIN);
+            lay_out(&mut e);
+            assert_eq!(e.handles(), [handle]);
+            e.finish_figure();
+        }
+    }
+
+    #[test]
+    fn a_press_elsewhere_starts_another_text() {
+        let mut e = writing();
+        drag(&mut e, &[(0, 7)], false, PLAIN);
+        assert_eq!((e.text().unwrap().text(), e.text_at()), ("", Some((0, 7))));
+        type_in(&mut e, "de");
+        assert_eq!((count(&e, RED), e.doc.undo_steps()), (5, 2));
+        // The right button starts none.
+        e.finish_figure();
+        assert!(e.text().is_none());
+        drag(&mut e, &[(3, 3)], true, PLAIN);
+        assert!(e.text().is_none());
+    }
+
+    #[test]
+    fn text_has_the_primary_color_and_soft_edges() {
+        let mut e = writing();
+        e.primary = BLUE;
+        assert!(e.update_figure());
+        assert_eq!((count(&e, RED), count(&e, BLUE)), (0, 3));
+        e.show_text(TextLook { pixels: vec![((0, 0), 100), ((-1, 0), 255)], ..TextLook::default() });
+        assert_eq!((at(&e, 0, 0), count(&e, Rgba::WHITE)), (faint(BLUE, 100, Rgba::WHITE), 63));
+    }
+
+    #[test]
+    fn text_stays_inside_the_selection() {
+        let mut e = editor(Tool::Text);
+        e.doc.select(Some(Selection::from_points(8, 8, [(2, 2)])));
+        drag(&mut e, &[(1, 2)], false, PLAIN);
+        type_in(&mut e, "abc");
+        assert_eq!(reds(&e), [(2, 2)]);
+    }
+
+    #[test]
+    fn other_changes_end_the_text() {
+        let changes: [fn(&mut Editor); 4] = [
+            |e| e.doc.select_all(),
+            |e| e.doc.mark_saved(),
+            |e| e.tool = Tool::Brush,
+            |e| e.set_document(Document::new(8, 8)),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut e = writing();
+            change(&mut e);
+            let before = e.doc.active_image().clone();
+            assert!(e.text().is_none() && e.text_at().is_none(), "change {i}");
+            assert!(!e.edit_text(|t| t.insert("x")) && !e.update_figure(), "change {i}");
+            e.show_text(TextLook::default());
+            assert_eq!(e.doc.active_image(), &before, "change {i}");
+        }
     }
 }
